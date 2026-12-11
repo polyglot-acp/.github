@@ -1,0 +1,93 @@
+name: Dispatch Org Integration
+
+on:
+  workflow_call:
+    inputs:
+      app_id:
+        description: "Org GitHub App ID (from vars.POLYGLOT_APP_ID)"
+        required: true
+        type: string
+      event_type:
+        description: "repository_dispatch event_type for polyglot-acp/.github"
+        required: true
+        type: string
+      acpd_ref:
+        description: "polyglot-acpd ref to test"
+        required: false
+        default: main
+        type: string
+      server_ref:
+        description: "polyglot-server ref to test"
+        required: false
+        default: main
+        type: string
+      client_ref:
+        description: "polyglot-client ref to test"
+        required: false
+        default: main
+        type: string
+    secrets:
+      POLYGLOT_APP_PRIVATE_KEY:
+        description: "Org GitHub App private key PEM"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  dispatch:
+    name: Trigger polyglot-acp/.github integration
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify GitHub App credentials are configured
+        env:
+          HAS_PRIVATE_KEY: ${{ secrets.POLYGLOT_APP_PRIVATE_KEY != '' }}
+        run: |
+          if [ "$HAS_PRIVATE_KEY" != "true" ]; then
+            echo "::error::POLYGLOT_APP_PRIVATE_KEY org secret is not configured." >&2
+            exit 1
+          fi
+
+      - name: Mint short-lived GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ inputs.app_id }}
+          private-key: ${{ secrets.POLYGLOT_APP_PRIVATE_KEY }}
+          owner: polyglot-acp
+          repositories: .github
+
+      - name: Send repository_dispatch to polyglot-acp/.github
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          EVENT_TYPE: ${{ inputs.event_type }}
+          ACPD_REF: ${{ inputs.acpd_ref }}
+          SERVER_REF: ${{ inputs.server_ref }}
+          CLIENT_REF: ${{ inputs.client_ref }}
+          SOURCE_REPO: ${{ github.repository }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          payload="$(jq -n \
+            --arg event_type "$EVENT_TYPE" \
+            --arg acpd_ref "$ACPD_REF" \
+            --arg server_ref "$SERVER_REF" \
+            --arg client_ref "$CLIENT_REF" \
+            --arg source_repo "$SOURCE_REPO" \
+            --arg source_sha "$SOURCE_SHA" \
+            '{
+              event_type: $event_type,
+              client_payload: {
+                acpd_ref: $acpd_ref,
+                server_ref: $server_ref,
+                client_ref: $client_ref,
+                source_repo: $source_repo,
+                source_sha: $source_sha
+              }
+            }')"
+          curl --fail-with-body -sS -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/polyglot-acp/.github/dispatches" \
+            -d "$payload"

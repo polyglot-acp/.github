@@ -1,0 +1,116 @@
+name: Cross-Repo Integration
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      acpd_ref:
+        description: "polyglot-acpd branch, tag, or SHA"
+        required: false
+        default: main
+        type: string
+      server_ref:
+        description: "polyglot-server branch, tag, or SHA"
+        required: false
+        default: main
+        type: string
+      client_ref:
+        description: "polyglot-client branch, tag, or SHA"
+        required: false
+        default: main
+        type: string
+  repository_dispatch:
+    types:
+      - acpd-spec-updated
+      - server-protocol-updated
+      - client-acp-updated
+
+permissions:
+  contents: read
+
+concurrency:
+  group: >-
+    integration-${{ github.event_name }}-${{ github.ref }}-${{ inputs.acpd_ref || github.event.client_payload.acpd_ref || 'main' }}-${{ inputs.server_ref || github.event.client_payload.server_ref || 'main' }}-${{ inputs.client_ref || github.event.client_payload.client_ref || 'main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  acpd-rust:
+    name: polyglot-acpd (Rust)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout polyglot-acpd
+        uses: actions/checkout@v4
+        with:
+          repository: polyglot-acp/polyglot-acpd
+          ref: ${{ inputs.acpd_ref || github.event.client_payload.acpd_ref || 'main' }}
+          path: polyglot-acpd
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: polyglot-acpd -> target
+
+      - name: Run Rust workspace tests & daemon check
+        working-directory: polyglot-acpd
+        run: |
+          cargo test --workspace
+          cargo run -p acpd-daemon -- --check
+
+  server-go:
+    name: polyglot-server (Go)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout polyglot-server
+        uses: actions/checkout@v4
+        with:
+          repository: polyglot-acp/polyglot-server
+          ref: ${{ inputs.server_ref || github.event.client_payload.server_ref || 'main' }}
+          path: polyglot-server
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: polyglot-server/go.mod
+          cache: true
+          cache-dependency-path: polyglot-server/go.sum
+
+      - name: Vet and test polyglot-server
+        working-directory: polyglot-server
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+  client-acp:
+    name: polyglot-client (Dart packages/acp)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout polyglot-client (packages/acp)
+        uses: actions/checkout@v4
+        with:
+          repository: polyglot-acp/polyglot-client
+          ref: ${{ inputs.client_ref || github.event.client_payload.client_ref || 'main' }}
+          path: polyglot-client
+          sparse-checkout: |
+            packages/acp
+
+      - name: Set up Flutter / Dart SDK
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Analyze and test packages/acp
+        working-directory: polyglot-client/packages/acp
+        run: |
+          dart pub get
+          dart analyze --fatal-infos
+          dart test
