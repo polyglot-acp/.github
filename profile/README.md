@@ -23,4 +23,4 @@ flowchart TB
     ACPD <-->|ACP over stdio| AGENTS["Antigravity · Codex · Grok · Custom ACP"]
 ```
 
-All public repositories are licensed under the **Apache License, Version 2.0**.
+Core public repositories are licensed under the **Apache License, Version 2.0** (`polyglot-chips` is licensed under the **MIT License**); see each repository's `LICENSE` file for details.
