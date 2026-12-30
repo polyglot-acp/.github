@@ -1311,6 +1311,7 @@ def analyze_file_structure(
 def _collect_candidate_workspace_paths(
     repo_root: Path, git_repo: Optional[GitRepo]
 ) -> List[str]:
+    repo_root = repo_root.resolve()
     if git_repo is not None and git_repo.is_git_repo():
         return git_repo.list_workspace_files()
     paths: List[str] = []
@@ -1562,6 +1563,7 @@ def _check_structural_metrics(
 def check_readme_registrations(
     repo_root: Path, changes: Sequence[ChangedFile]
 ) -> List[ArchViolation]:
+    repo_root = repo_root.resolve()
     violations: List[ArchViolation] = []
     for ch in changes:
         if ch.status != "A" or not is_production_source_path(ch.path):
@@ -1903,6 +1905,7 @@ class StressTarget:
 
 def discover_changed_test_targets(repo_root: Path, base_ref: str) -> List[StressTarget]:
     """Auto-discover changed runnable test files relative to `--base` and group by runner."""
+    repo_root = repo_root.resolve()
     git_repo = GitRepo(repo_root)
     if not git_repo.is_git_repo():
         return []
@@ -2178,9 +2181,12 @@ def run_stress(args: argparse.Namespace) -> int:
 
                 if rc != 0:
                     try:
-                        repro_repo = normalize_rel_path(str(target.cwd.relative_to(Path.cwd()))) or "."
+                        repro_repo = (
+                            normalize_rel_path(str(target.cwd.resolve().relative_to(Path.cwd().resolve())))
+                            or "."
+                        )
                     except ValueError:
-                        repro_repo = str(target.cwd)
+                        repro_repo = str(target.cwd.resolve())
                     repro_guard_cmd = [
                         "python",
                         "tools/polyglot_guard.py",
