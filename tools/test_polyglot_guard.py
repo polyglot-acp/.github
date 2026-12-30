@@ -1,0 +1,535 @@
+#!/usr/bin/env python3
+"""Unit and integration tests for tools/polyglot_guard.py (stdlib unittest)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import polyglot_guard as guard  # noqa: E402
+
+
+def _git(repo: Path, *args: str) -> str:
+    res = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=True,
+    )
+    return res.stdout
+
+
+def _init_git_repo(repo: Path) -> None:
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "ci@polyglot.example")
+    _git(repo, "config", "user.name", "Polyglot CI")
+
+
+def _write(repo: Path, rel_path: str, content: str) -> Path:
+    full = repo / rel_path
+    full.parent.mkdir(parents=True, exist_ok=True)
+    full.write_text(content, encoding="utf-8", newline="\n")
+    return full
+
+
+def _commit_all(repo: Path, message: str) -> str:
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", message)
+    return _git(repo, "rev-parse", "HEAD").strip()
+
+
+def _run_guard_cli(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(TOOLS_DIR / "polyglot_guard.py"), *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+
+
+class TestArchCyclesAndParsing(unittest.TestCase):
+    def test_dot_paths_and_ignored_dirs_are_preserved(self) -> None:
+        self.assertEqual(guard.normalize_rel_path("./.dart_tool/a.dart"), ".dart_tool/a.dart")
+        self.assertEqual(guard.normalize_rel_path(".eslintrc.js"), ".eslintrc.js")
+        self.assertTrue(guard.has_ignored_dir(".dart_tool/a.dart"))
+        self.assertTrue(guard.has_ignored_dir(".gradle/cache.dart"))
+        self.assertFalse(guard.has_ignored_dir(".storybook/main.ts"))
+
+    def test_tarjan_full_and_incremental_dart_cycles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_git_repo(repo)
+            _write(repo, "pubspec.yaml", "name: demo_app\n")
+            _write(repo, "lib/a.dart", "import 'package:demo_app/b.dart';\nclass A {}\n")
+            _write(repo, "lib/b.dart", "import 'a.dart';\nclass B {}\n")
+            _write(
+                repo,
+                "lib/c.dart",
+                "// import 'a.dart';\nconst s = '''\nimport 'b.dart';\n''';\nclass C {}\n",
+            )
+            _write(
+                repo,
+                "lib/c.g.dart",
+                "// GENERATED CODE - DO NOT MODIFY BY HAND\nimport 'a.dart';\n",
+            )
+            _commit_all(repo, "base with existing 2-node cycle")
+            _git(repo, "checkout", "-b", "feat/test")
+
+            res_zero = _run_guard_cli(
+                "arch", "--repo", str(repo), "--base", "main", "--require-zero-cycles", "--json"
+            )
+            self.assertEqual(res_zero.returncode, 1, res_zero.stdout + res_zero.stderr)
+            report = json.loads(res_zero.stdout)
+            self.assertEqual(report["cycle_count"], 1)
+            self.assertEqual(report["violations"][0]["rule"], "import-cycle")
+            self.assertIn("lib/a.dart", report["violations"][0]["message"])
+            self.assertIn("lib/b.dart", report["violations"][0]["message"])
+
+            # Incremental mode with untouched existing cycle passes
+            _write(repo, "lib/d.dart", "import 'c.dart';\nclass D {}\n")
+            res_inc_ok = _run_guard_cli("arch", "--repo", str(repo), "--base", "main", "--json")
+            self.assertEqual(res_inc_ok.returncode, 0, res_inc_ok.stdout + res_inc_ok.stderr)
+
+            # Expanding existing cycle to a->b->c->a must fail
+            _write(repo, "lib/b.dart", "import 'c.dart';\nclass B {}\n")
+            _write(repo, "lib/c.dart", "import 'a.dart';\nclass C {}\n")
+            res_expand = _run_guard_cli("arch", "--repo", str(repo), "--base", "main", "--json")
+            self.assertEqual(res_expand.returncode, 1, res_expand.stdout + res_expand.stderr)
+            exp_report = json.loads(res_expand.stdout)
+            self.assertIn(
+                "import-cycle-regression", [v["rule"] for v in exp_report["violations"]]
+            )
+
+    def test_ts_relative_esm_and_semicolonless_bare_imports(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_git_repo(repo)
+            _write(repo, "src/init.ts", "export const init = 1\n")
+            _write(
+                repo,
+                "src/index.ts",
+                "import './init'\nimport { alpha } from './alpha.js'\nexport { alpha }\n",
+            )
+            _write(
+                repo,
+                "src/alpha.ts",
+                "import { beta } from './sub'\nexport const alpha = () => beta()\n",
+            )
+            _write(repo, "src/sub/index.ts", "export const beta = () => 42\n")
+            _commit_all(repo, "acyclic ts base")
+            _git(repo, "checkout", "-b", "feat/ts-cycle")
+
+            res_ok = _run_guard_cli(
+                "arch", "--repo", str(repo), "--base", "main", "--require-zero-cycles"
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+            # Bare import cycle: init.ts -> index.ts -> init.ts (no semicolons)
+            _write(repo, "src/init.ts", "import './index'\nexport const init = 1\n")
+            res_fail = _run_guard_cli("arch", "--repo", str(repo), "--base", "main", "--json")
+            self.assertEqual(res_fail.returncode, 1)
+            report = json.loads(res_fail.stdout)
+            self.assertIn("import-cycle-regression", [v["rule"] for v in report["violations"]])
+
+    def test_arch_fails_closed_when_base_ref_is_unresolvable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_git_repo(repo)
+            _write(repo, "pubspec.yaml", "name: base_demo\n")
+            _write(repo, "lib/a.dart", "class A {}\n")
+            _commit_all(repo, "init")
+
+            res = _run_guard_cli("arch", "--repo", str(repo), "--base", "nonexistent-ref-xyz")
+            self.assertEqual(res.returncode, 2)
+            self.assertIn("unable to resolve base ref", res.stderr)
+
+
+class TestArchDartPartGuard(unittest.TestCase):
+    def test_blocks_new_handwritten_part_and_exempts_generated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_git_repo(repo)
+            _write(repo, "pubspec.yaml", "name: part_demo\n")
+            _write(repo, "lib/legacy.dart", "part 'legacy_extra.dart';\nclass Legacy {}\n")
+            _write(repo, "lib/legacy_extra.dart", "part of 'legacy.dart';\n")
+            _commit_all(repo, "base with legacy part")
+            _git(repo, "checkout", "-b", "feat/parts")
+
+            _write(
+                repo,
+                "lib/legacy.dart",
+                (
+                    "part 'legacy_extra.dart';\n"
+                    "part 'legacy.g.dart';\n"
+                    "part 'legacy.freezed.dart';\n"
+                    "// part 'commented.dart';\n"
+                    "const doc = '''\npart 'in_string.dart';\n''';\n"
+                    "class Legacy { int x = 1; }\n"
+                ),
+            )
+            _write(
+                repo,
+                "lib/legacy.g.dart",
+                "// GENERATED CODE - DO NOT MODIFY BY HAND\npart of 'legacy.dart';\n",
+            )
+            res_pass = _run_guard_cli("arch", "--repo", str(repo), "--base", "main", "--json")
+            self.assertEqual(res_pass.returncode, 0, res_pass.stdout + res_pass.stderr)
+
+            _write(repo, "lib/new_split.dart", "part 'new_split_helpers.dart';\nclass NewSplit {}\n")
+            _write(repo, "lib/new_split_helpers.dart", "part of 'new_split.dart';\n")
+            res_fail = _run_guard_cli("arch", "--repo", str(repo), "--base", "main", "--json")
+            self.assertEqual(res_fail.returncode, 1)
+            report = json.loads(res_fail.stdout)
+            part_violations = [
+                v for v in report["violations"] if v["rule"] == "no-new-dart-part"
+            ]
+            self.assertEqual(len(part_violations), 2, report)
+
+
+class TestArchMonotonicStructuralMetrics(unittest.TestCase):
+    def test_for_header_semicolons_and_mixin_class_constructor(self) -> None:
+        # `for (var i = 0; i < n; i++) { if (x) {} }` must nest the `if` (1 + 2 = 3)
+        cc = guard.compute_cognitive_complexity(
+            "for (var i = 0; i < n; i++) { if (x) { return i; } }"
+        )
+        self.assertEqual(cc, 3)
+
+        # Dart 3 `mixin class Foo` must identify class `Foo` and exempt its constructor params
+        src = (
+            "mixin class MultiParamMixin {\n"
+            "  final int a, b, c, d, e, f, g, h;\n"
+            "  const MultiParamMixin(this.a, this.b, this.c, this.d, this.e, this.f, this.g, this.h);\n"
+            "}\n"
+        )
+        m = guard.analyze_file_structure("lib/m.dart", src, 0)
+        self.assertIsNotNone(m)
+        assert m is not None
+        self.assertIn("MultiParamMixin", m.class_mutable_fields)
+        self.assertNotIn("class", m.class_mutable_fields)
+
+    def test_deep_cohesive_module_is_never_penalized_for_line_count(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_git_repo(repo)
+            _write(repo, "pubspec.yaml", "name: deep_demo\n")
+            _commit_all(repo, "empty base")
+            _git(repo, "checkout", "-b", "feat/deep-module")
+
+            lines = [
+                "class DeepCohesiveWidget {",
+                "  final int a, b, c, d, e, f, g, h, i, j;",
+                "  static const int version = 1;",
+                "  const DeepCohesiveWidget({",
+                "    required this.a, required this.b, required this.c,",
+                "    required this.d, required this.e, required this.f,",
+                "    required this.g, required this.h, required this.i,",
+                "    required this.j,",
+                "  });",
+            ]
+            for idx in range(45):
+                lines.append(f"  int helper{idx}(int x) {{")
+                lines.append(f"    final y = x + {idx};")
+                lines.append("    return y * 2;")
+                lines.append("  }")
+            lines.append("}")
+            _write(repo, "lib/deep_module.dart", "\n".join(lines) + "\n")
+
+            res = _run_guard_cli("arch", "--repo", str(repo), "--base", "main", "--json")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_fanout_fields_complexity_and_params_monotonic_non_regression(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_git_repo(repo)
+            _write(repo, "pubspec.yaml", "name: metrics_demo\n")
+            for idx in range(6):
+                _write(repo, f"lib/dep_{idx}.dart", f"const dep{idx} = {idx};\n")
+
+            legacy_src = (
+                "import 'dep_0.dart';\n"
+                "import 'dep_1.dart';\n"
+                "import 'dep_2.dart';\n"
+                "import 'dep_3.dart';\n"
+                "class LegacyFat {\n"
+                "  static const int kConst = 0;\n"
+                "  final int immutable = 1;\n"
+                "  int f1 = 0;\n"
+                "  int f2 = 0;\n"
+                "  int f3 = 0;\n"
+                "  int f4 = 0;\n"
+                "  int tangled(int a, int b, int c, int d) {\n"
+                "    if (a > 0) {\n"
+                "      for (var i = 0; i < b; i++) {\n"
+                "        if (c > 0 && d > 0) {\n"
+                "          return i;\n"
+                "        }\n"
+                "      }\n"
+                "    }\n"
+                "    return 0;\n"
+                "  }\n"
+                "}\n"
+            )
+            _write(repo, "lib/legacy_fat.dart", legacy_src)
+            _commit_all(repo, "base with over-limit legacy file")
+            _git(repo, "checkout", "-b", "feat/touch-legacy")
+
+            thresholds = [
+                "--max-internal-fanout", "3",
+                "--max-class-fields", "3",
+                "--max-cognitive-complexity", "5",
+                "--max-function-params", "3",
+            ]
+
+            _write(repo, "lib/legacy_fat.dart", legacy_src + "// harmless comment\n")
+            res_same = _run_guard_cli(
+                "arch", "--repo", str(repo), "--base", "main", *thresholds, "--json"
+            )
+            self.assertEqual(res_same.returncode, 0, res_same.stdout + res_same.stderr)
+
+            worse_src = (
+                "import 'dep_0.dart';\n"
+                "import 'dep_1.dart';\n"
+                "import 'dep_2.dart';\n"
+                "import 'dep_3.dart';\n"
+                "import 'dep_4.dart';\n"
+                "class LegacyFat {\n"
+                "  static const int kConst = 0;\n"
+                "  final int immutable = 1;\n"
+                "  int f1 = 0;\n"
+                "  int f2 = 0;\n"
+                "  int f3 = 0;\n"
+                "  int f4 = 0;\n"
+                "  int f5 = 0;\n"
+                "  int tangled(int a, int b, int c, int d, int e) {\n"
+                "    if (a > 0) {\n"
+                "      for (var i = 0; i < b; i++) {\n"
+                "        if (c > 0 && d > 0) {\n"
+                "          if (e > 0) {\n"
+                "            return i;\n"
+                "          }\n"
+                "        }\n"
+                "      }\n"
+                "    }\n"
+                "    return 0;\n"
+                "  }\n"
+                "}\n"
+            )
+            _write(repo, "lib/legacy_fat.dart", worse_src)
+            res_worse = _run_guard_cli(
+                "arch", "--repo", str(repo), "--base", "main", *thresholds, "--json"
+            )
+            self.assertEqual(res_worse.returncode, 1)
+            report = json.loads(res_worse.stdout)
+            rules = {v["rule"] for v in report["violations"]}
+            self.assertEqual(
+                rules,
+                {
+                    "internal-fanout",
+                    "class-mutable-fields",
+                    "cognitive-complexity",
+                    "function-params",
+                },
+                report,
+            )
+
+
+class TestArchReadmeRegistration(unittest.TestCase):
+    def test_requires_registration_for_any_new_prod_file_when_readme_exists(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_git_repo(repo)
+            _write(repo, "pubspec.yaml", "name: readme_demo\n")
+            _write(repo, "lib/state/README.md", "# State\n- `existing.dart`\n")
+            _write(repo, "lib/state/existing.dart", "class Existing {}\n")
+            _commit_all(repo, "base with directory README")
+            _git(repo, "checkout", "-b", "feat/new-files")
+
+            _write(repo, "lib/other/unlisted_ok.dart", "class Ok {}\n")
+            _write(repo, "lib/state/auto.g.dart", "class AutoGen {}\n")
+            _write(repo, "lib/state/existing_test.dart", "void main() {}\n")
+            res_ok = _run_guard_cli("arch", "--repo", str(repo), "--base", "main", "--json")
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+            _write(repo, "lib/state/brand_new.dart", "class BrandNew {}\n")
+            _write(repo, "lib/state/helper_script.py", "X = 1\n")
+            res_fail = _run_guard_cli("arch", "--repo", str(repo), "--base", "main", "--json")
+            self.assertEqual(res_fail.returncode, 1)
+            report = json.loads(res_fail.stdout)
+            flagged = {
+                v["path"]
+                for v in report["violations"]
+                if v["rule"] == "readme-registration"
+            }
+            self.assertEqual(flagged, {"lib/state/brand_new.dart", "lib/state/helper_script.py"})
+
+            _write(
+                repo,
+                "lib/state/README.md",
+                "# State\n- `existing.dart`\n- `brand_new.dart`\n- `helper_script.py`\n",
+            )
+            res_fixed = _run_guard_cli("arch", "--repo", str(repo), "--base", "main", "--json")
+            self.assertEqual(res_fixed.returncode, 0, res_fixed.stdout + res_fixed.stderr)
+
+
+class TestStressHarness(unittest.TestCase):
+    def test_seed_injection_for_dart_flutter_go_and_vitest(self) -> None:
+        self.assertEqual(
+            guard.inject_seed_into_command(["dart", "test", "test/a_test.dart"], 77),
+            ["dart", "test", "--test-randomize-ordering-seed=77", "test/a_test.dart"],
+        )
+        self.assertEqual(
+            guard.inject_seed_into_command(["flutter", "test", "test/a_test.dart"], 88),
+            ["flutter", "test", "--test-randomize-ordering-seed=88", "test/a_test.dart"],
+        )
+        self.assertEqual(
+            guard.inject_seed_into_command(["go", "test", "./..."], 99),
+            ["go", "test", "-race", "-shuffle=99", "./..."],
+        )
+        self.assertEqual(
+            guard.inject_seed_into_command(["npx", "vitest", "run", "src/a.test.ts"], 123),
+            ["npx", "vitest", "run", "--sequence.shuffle", "--sequence.seed=123", "src/a.test.ts"],
+        )
+        already = ["dart", "test", "--test-randomize-ordering-seed=5", "test/a_test.dart"]
+        self.assertEqual(guard.inject_seed_into_command(already, 99), already)
+
+    def test_auto_discovers_only_runnable_changed_tests_across_languages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_git_repo(repo)
+            _write(repo, "mobile/pubspec.yaml", "name: m\ndependencies:\n  flutter:\n    sdk: flutter\n")
+            _write(repo, "srv/go.mod", "module example.com/srv\n")
+            _write(repo, "web/package.json", '{"devDependencies":{"vitest":"^3.0.0"}}\n')
+            _commit_all(repo, "base")
+            _git(repo, "checkout", "-b", "feat/tests")
+
+            _write(repo, "mobile/test/sample_test.dart", "void main() {}\n")
+            _write(repo, "srv/pkg/foo_test.go", "package pkg\n")
+            _write(repo, "web/src/app.test.ts", "export {};\n")
+            # Non-runnable test helpers in __tests__/ and tests/ must NOT be passed to runners
+            _write(repo, "web/src/__tests__/setup.ts", "export const setup = true;\n")
+            _write(repo, "tests/helpers.py", "HELPER = 1\n")
+            _write(repo, "tests/test_ok.py", "import unittest\n")
+
+            targets = guard.discover_changed_test_targets(repo, "main")
+            by_label = {t.label: t for t in targets}
+            self.assertEqual(by_label["flutter:mobile"].cmd, ["flutter", "test", "test/sample_test.dart"])
+            self.assertEqual(by_label["go:srv"].cmd, ["go", "test", "-race", "-count=1", "./pkg"])
+            self.assertEqual(by_label["vitest:web"].cmd, ["npx", "vitest", "run", "src/app.test.ts"])
+            py_target = next(t for t in targets if t.label.startswith("python:"))
+            self.assertEqual(py_target.cmd[-1], "tests/test_ok.py")
+            self.assertNotIn("tests/helpers.py", py_target.cmd)
+
+    def test_stress_pins_cpu_affinity_runs_n_times_and_cleans_jitter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            log_file = work / "runs.jsonl"
+            probe_script = work / "probe.py"
+            probe_script.write_text(
+                (
+                    "import ctypes, json, os, sys\n"
+                    "aff_count = None\n"
+                    "if hasattr(os, 'sched_getaffinity'):\n"
+                    "    aff_count = len(os.sched_getaffinity(0))\n"
+                    "elif sys.platform == 'win32':\n"
+                    "    k = ctypes.WinDLL('kernel32', use_last_error=True)\n"
+                    "    k.GetCurrentProcess.restype = ctypes.c_void_p\n"
+                    "    k.GetProcessAffinityMask.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]\n"
+                    "    k.GetProcessAffinityMask.restype = ctypes.c_int\n"
+                    "    pm, sm = ctypes.c_size_t(0), ctypes.c_size_t(0)\n"
+                    "    if k.GetProcessAffinityMask(k.GetCurrentProcess(), ctypes.byref(pm), ctypes.byref(sm)):\n"
+                    "        aff_count = bin(pm.value).count('1')\n"
+                    "rec = {\n"
+                    "    'run': int(os.environ['POLYGLOT_GUARD_RUN']),\n"
+                    "    'seed': int(os.environ['POLYGLOT_GUARD_SEED']),\n"
+                    "    'aff_count': aff_count,\n"
+                    "}\n"
+                    f"with open({str(log_file)!r}, 'a', encoding='utf-8') as fh:\n"
+                    "    fh.write(json.dumps(rec) + '\\n')\n"
+                ),
+                encoding="utf-8",
+            )
+
+            before_jitter_dirs = {
+                p.name for p in Path(tempfile.gettempdir()).glob("polyglot_guard_jitter_*")
+            }
+
+            res = _run_guard_cli(
+                "stress",
+                "--repo", str(work),
+                "--runs", "3",
+                "--cpus", "1",
+                "--seed", "4200",
+                "--jitter",
+                "--",
+                sys.executable,
+                str(probe_script),
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            records = [
+                json.loads(line)
+                for line in log_file.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(records), 3)
+            self.assertEqual([r["run"] for r in records], [1, 2, 3])
+            self.assertEqual([r["seed"] for r in records], [4200, 4201, 4202])
+
+            if sys.platform == "win32" or hasattr(os, "sched_getaffinity"):
+                for r in records:
+                    self.assertEqual(r["aff_count"], 1, f"Expected CPU affinity=1, got {r}")
+
+            after_jitter_dirs = {
+                p.name for p in Path(tempfile.gettempdir()).glob("polyglot_guard_jitter_*")
+            }
+            self.assertEqual(after_jitter_dirs - before_jitter_dirs, set())
+
+    def test_stress_fail_fast_reports_run_seed_repo_and_repro_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            counter_file = work / "count.txt"
+            flaky_script = work / "fail_on_two.py"
+            flaky_script.write_text(
+                (
+                    "import os, sys\n"
+                    "run = int(os.environ.get('POLYGLOT_GUARD_RUN', '0'))\n"
+                    f"with open({str(counter_file)!r}, 'a', encoding='utf-8') as fh:\n"
+                    "    fh.write(f'{run}\\n')\n"
+                    "sys.exit(7 if run == 2 else 0)\n"
+                ),
+                encoding="utf-8",
+            )
+
+            res = _run_guard_cli(
+                "stress",
+                "--repo", str(work),
+                "--runs", "5",
+                "--cpus", "1",
+                "--seed", "9000",
+                "--",
+                sys.executable,
+                str(flaky_script),
+            )
+            self.assertEqual(res.returncode, 7)
+            executed = counter_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(executed, ["1", "2"])
+            self.assertIn("FAILED on run 2/5", res.stderr)
+            self.assertIn("seed=9001", res.stderr)
+            self.assertIn("Reproduce", res.stderr)
+            self.assertIn("--repo", res.stderr)
+            self.assertIn("--seed 9001", res.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

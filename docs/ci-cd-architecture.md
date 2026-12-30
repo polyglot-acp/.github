@@ -33,6 +33,29 @@ Called by `polyglot-acpd`, `polyglot-server`, and `polyglot-client` after `main`
 
 Child repo dispatch jobs are guarded by `vars.POLYGLOT_APP_ID != ''`, so existing repo CI stays green before the Org GitHub App is configured and activates automatically once configured.
 
+### 3. `tools/polyglot_guard.py` & `.github/workflows/reusable-guard.yml` (Shared Engineering Guard)
+Org-wide, zero-dependency Python 3 stdlib engineering guardrail and reusable `workflow_call` workflow enforcing structural invariants without hand-maintained filename allowlists or keyword blacklists:
+- **`arch` (Structural Gate)**:
+  - Dependency graph acyclicity via iterative Tarjan SCC (Dart + TS/JS), supporting `--require-zero-cycles` (whole-repo) and default incremental non-regression against `--base`.
+  - PR diff block on newly added hand-written Dart `part` / `part of` directives (exempting code-generator targets such as `.g.dart` / `.freezed.dart`).
+  - Monotonic non-regression structural health checks on added/modified production files (internal import fan-out, per-class mutable instance fields, per-function cognitive complexity and parameter count) so cohesive deep modules are never penalized for line count.
+  - Directory `README.md` registration check for newly added non-generated production source files whenever a sibling `README.md` exists.
+- **`stress` (Flake-Detection Harness)**:
+  - Auto-discovers changed test files relative to `--base` (`*_test.dart`, `*_test.go`, `*.test.ts(x)` / `*.spec.ts(x)`, Python `unittest`) or wraps any custom command after `--`.
+  - Pins test subprocesses to 1–2 logical CPUs (`taskset`/`os.sched_setaffinity` on Linux, Win32 `SetProcessAffinityMask` on Windows), injects per-run ordering seeds, optionally adds controlled CPU + `fsync` jitter with strict process-tree and temp-dir cleanup, and stops on first failure with a one-line reproducer command.
+- **Self-test CI**: `.github/workflows/guard-ci.yml` runs `tools/test_polyglot_guard.py` on both `ubuntu-latest` and `windows-latest`.
+
+Minimal caller integration:
+
+```yaml
+jobs:
+  guard:
+    uses: polyglot-acp/.github/.github/workflows/reusable-guard.yml@main
+    with:
+      run_arch: true
+      run_stress: false
+```
+
 ---
 
 ## One-Time Org GitHub App Setup
