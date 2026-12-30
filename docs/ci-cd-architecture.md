@@ -35,11 +35,12 @@ Child repo dispatch jobs are guarded by `vars.POLYGLOT_APP_ID != ''`, so existin
 
 ### 3. `tools/polyglot_guard.py` & `.github/workflows/reusable-guard.yml` (Shared Engineering Guard)
 Org-wide, zero-dependency Python 3 stdlib engineering guardrail and reusable `workflow_call` workflow enforcing structural invariants without hand-maintained filename allowlists or keyword blacklists:
-- **`arch` (Structural Gate)**:
-  - Dependency graph acyclicity via iterative Tarjan SCC (Dart + TS/JS), supporting `--require-zero-cycles` (whole-repo) and default incremental non-regression against `--base`.
-  - PR diff block on newly added hand-written Dart `part` / `part of` directives (exempting code-generator targets such as `.g.dart` / `.freezed.dart`).
-  - Monotonic non-regression structural health checks on added/modified production files (internal import fan-out, per-class mutable instance fields, per-function cognitive complexity and parameter count) so cohesive deep modules are never penalized for line count.
-  - Directory `README.md` registration check for newly added non-generated production source files whenever a sibling `README.md` exists.
+- **`arch` (Hard Structural Gates + Advisory Telemetry)**:
+  - **Hard Gates (blocking, non-zero exit — strictly 2 invariants)**:
+    1. **No new cross-file dependency cycles** via iterative Tarjan SCC (Dart + TS/JS), diff-only against `--base` by default, with optional `--require-zero-cycles` for repositories that have cleared legacy cycles.
+    2. **No newly added hand-written Dart `part` / `part of` directives** in PR diffs (exempting standard code-generator bridges such as `.g.dart` / `.freezed.dart`).
+  - **Advisory Telemetry (read-only review hints, never fails CI)**:
+    - Monotonic structural health signals on added/modified production files (internal import fan-out, per-class mutable instance fields, per-function cognitive complexity and parameter count) and sibling directory `README.md` registration reminders for newly added production files. Keeping these advisory prevents metric-gaming splits (barrel forwarding or `StateBag` wrappers) while giving reviewers a clear structural map.
 - **`stress` (Flake-Detection Harness)**:
   - Auto-discovers changed test files relative to `--base` (`*_test.dart`, `*_test.go`, `*.test.ts(x)` / `*.spec.ts(x)`, Python `unittest`) or wraps any custom command after `--`.
   - Pins test subprocesses to 1–2 logical CPUs (`taskset`/`os.sched_setaffinity` on Linux, Win32 `SetProcessAffinityMask` on Windows), injects per-run ordering seeds, optionally adds controlled CPU + `fsync` jitter with strict process-tree and temp-dir cleanup, and stops on first failure with a one-line reproducer command.

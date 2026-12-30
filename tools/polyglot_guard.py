@@ -3,16 +3,18 @@
 
 Pure Python 3 standard-library CLI (Windows / Linux / macOS) providing:
   - `arch`: Structural architecture gate with zero hand-maintained filename allowlists:
-      1. Dependency graph acyclicity via iterative Tarjan SCC (Dart + TS/JS),
-         supporting whole-repo (`--require-zero-cycles`) and incremental
-         non-regression against `--base`.
-      2. PR diff block on newly introduced hand-written Dart `part` / `part of`
-         directives (exempting standard code-generator targets such as `.g.dart`).
-      3. Monotonic structural health checks on added/modified production files
-         (internal import fan-out, per-class mutable instance fields, per-function
-         cognitive complexity and parameter count) instead of mechanical line caps.
-      4. Directory `README.md` registration check for newly added non-generated
-         production source files when a sibling `README.md` already exists.
+      Hard-blocking gates (exit non-zero):
+        1. Dependency graph acyclicity via iterative Tarjan SCC (Dart + TS/JS):
+           incremental non-regression against `--base` (default), or whole-repo
+           zero-cycles (`--require-zero-cycles`).
+        2. PR diff block on newly introduced hand-written Dart `part` / `part of`
+           directives (exempting standard code-generator targets such as `.g.dart`).
+      Advisory telemetry (read-only review hints; never fails CI):
+        3. Monotonic structural health telemetry on added/modified production files
+           (internal import fan-out, per-class mutable instance fields, per-function
+           cognitive complexity and parameter count).
+        4. Directory `README.md` registration reminder for newly added non-generated
+           production source files when a sibling `README.md` already exists.
   - `stress`: Language-agnostic flake-detection harness with instruction-0 CPU
       affinity pinning, optional controlled CPU + fsync background jitter,
       per-run ordering seed injection (Dart/Flutter, Go, Vitest, plus
@@ -1608,6 +1610,7 @@ def _emit_arch_report(
     cycle_count: int,
     changed_count: int,
     violations: Sequence[ArchViolation],
+    advisories: Sequence[ArchViolation],
 ) -> None:
     if args.json:
         print(
@@ -1624,6 +1627,10 @@ def _emit_arch_report(
                         {"rule": v.rule, "path": v.path, "line": v.line, "message": v.message}
                         for v in violations
                     ],
+                    "advisories": [
+                        {"rule": a.rule, "path": a.path, "line": a.line, "message": a.message}
+                        for a in advisories
+                    ],
                 },
                 indent=2,
             )
@@ -1633,11 +1640,17 @@ def _emit_arch_report(
     mode = "zero-cycles" if args.require_zero_cycles else "incremental"
     print(
         f"[polyglot_guard arch] mode={mode} indexed_files={indexed_files} "
-        f"cycles={cycle_count} changed_files={changed_count} violations={len(violations)}"
+        f"cycles={cycle_count} changed_files={changed_count} "
+        f"blocking={len(violations)} advisories={len(advisories)}"
     )
     for v in violations:
         loc = f"{v.path}:{v.line}" if v.line else v.path
         print(f"  FAIL [{v.rule}] {loc} — {v.message}")
+    if advisories:
+        print("  Advisory telemetry (review hints only; non-blocking):")
+        for a in advisories:
+            loc = f"{a.path}:{a.line}" if a.line else a.path
+            print(f"  INFO [{a.rule}] {loc} — {a.message}")
     if not violations:
         print("[polyglot_guard arch] PASS")
 
@@ -1676,6 +1689,7 @@ def run_arch(args: argparse.Namespace) -> int:
         base_cycles = find_tarjan_cycles(base_graph)
         changes = git_repo.changed_files(base_commit)
 
+    # Hard-blocking gates (strictly 2 invariants: dependency cycles + new handwritten Dart parts)
     violations: List[ArchViolation] = []
     violations.extend(
         _check_cycles(
@@ -1686,17 +1700,26 @@ def run_arch(args: argparse.Namespace) -> int:
             has_base=base_commit is not None,
         )
     )
+    advisories: List[ArchViolation] = []
     if base_commit is not None:
         violations.extend(
             _check_dart_parts(repo_root, git_repo, base_commit, changes, head_files, base_files)
         )
-        violations.extend(
+        # Advisory-only telemetry (review hints; never causes non-zero exit)
+        advisories.extend(
             _check_structural_metrics(args, changes, head_files, base_files, head_graph, base_graph)
         )
-        violations.extend(check_readme_registrations(repo_root, changes))
+        advisories.extend(check_readme_registrations(repo_root, changes))
 
     _emit_arch_report(
-        args, repo_root, base_commit, len(head_graph), len(head_cycles), len(changes), violations
+        args,
+        repo_root,
+        base_commit,
+        len(head_graph),
+        len(head_cycles),
+        len(changes),
+        violations,
+        advisories,
     )
     return 0 if not violations else 1
 
@@ -2244,15 +2267,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--_internal-jitter", dest="internal_jitter_dir", help=argparse.SUPPRESS)
     subparsers = parser.add_subparsers(dest="subcommand")
 
-    arch_p = subparsers.add_parser("arch", help="Run zero-enumeration structural architecture checks.")
+    arch_p = subparsers.add_parser(
+        "arch",
+        help="Run structural gates (cycles + new Dart part) and advisory telemetry.",
+    )
     arch_p.add_argument("--repo", default=".", help="Path to target repository (default: .)")
     arch_p.add_argument("--base", default="origin/main", help="Git base ref (default: origin/main)")
     arch_p.add_argument("--no-diff", action="store_true", help="Skip git diff checks; graph only")
-    arch_p.add_argument("--require-zero-cycles", action="store_true", help="Require zero cycles repo-wide")
-    arch_p.add_argument("--max-internal-fanout", type=int, default=15, help="Max internal import fan-out (default: 15)")
-    arch_p.add_argument("--max-class-fields", type=int, default=14, help="Max mutable instance fields per class (default: 14)")
-    arch_p.add_argument("--max-cognitive-complexity", type=int, default=25, help="Max cognitive complexity per function (default: 25)")
-    arch_p.add_argument("--max-function-params", type=int, default=7, help="Max parameters per non-ctor function (default: 7)")
+    arch_p.add_argument("--require-zero-cycles", action="store_true", help="Require zero cycles repo-wide (blocking)")
+    arch_p.add_argument("--max-internal-fanout", type=int, default=15, help="Advisory threshold: internal import fan-out (default: 15)")
+    arch_p.add_argument("--max-class-fields", type=int, default=14, help="Advisory threshold: mutable instance fields per class (default: 14)")
+    arch_p.add_argument("--max-cognitive-complexity", type=int, default=25, help="Advisory threshold: cognitive complexity per function (default: 25)")
+    arch_p.add_argument("--max-function-params", type=int, default=7, help="Advisory threshold: parameters per non-ctor function (default: 7)")
     arch_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON summary")
 
     stress_p = subparsers.add_parser("stress", help="Run constrained-CPU jitter stress loop.")

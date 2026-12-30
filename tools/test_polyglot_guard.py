@@ -247,6 +247,9 @@ class TestArchMonotonicStructuralMetrics(unittest.TestCase):
 
             res = _run_guard_cli("arch", "--repo", str(repo), "--base", "main", "--json")
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            report = json.loads(res.stdout)
+            self.assertEqual(report["violations"], [])
+            self.assertEqual(report["advisories"], [])
 
     def test_fanout_fields_complexity_and_params_monotonic_non_regression(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -296,6 +299,9 @@ class TestArchMonotonicStructuralMetrics(unittest.TestCase):
                 "arch", "--repo", str(repo), "--base", "main", *thresholds, "--json"
             )
             self.assertEqual(res_same.returncode, 0, res_same.stdout + res_same.stderr)
+            same_report = json.loads(res_same.stdout)
+            self.assertEqual(same_report["violations"], [])
+            self.assertEqual(same_report["advisories"], [])
 
             worse_src = (
                 "import 'dep_0.dart';\n"
@@ -329,9 +335,12 @@ class TestArchMonotonicStructuralMetrics(unittest.TestCase):
             res_worse = _run_guard_cli(
                 "arch", "--repo", str(repo), "--base", "main", *thresholds, "--json"
             )
-            self.assertEqual(res_worse.returncode, 1)
+            # Structural health metrics are advisory telemetry only: never fail CI (exit 0)
+            self.assertEqual(res_worse.returncode, 0, res_worse.stdout + res_worse.stderr)
             report = json.loads(res_worse.stdout)
-            rules = {v["rule"] for v in report["violations"]}
+            self.assertTrue(report["ok"])
+            self.assertEqual(report["violations"], [])
+            rules = {a["rule"] for a in report["advisories"]}
             self.assertEqual(
                 rules,
                 {
@@ -345,7 +354,9 @@ class TestArchMonotonicStructuralMetrics(unittest.TestCase):
 
 
 class TestArchReadmeRegistration(unittest.TestCase):
-    def test_requires_registration_for_any_new_prod_file_when_readme_exists(self) -> None:
+    def test_advises_registration_for_any_new_prod_file_when_readme_exists_without_blocking(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             _init_git_repo(repo)
@@ -360,16 +371,20 @@ class TestArchReadmeRegistration(unittest.TestCase):
             _write(repo, "lib/state/existing_test.dart", "void main() {}\n")
             res_ok = _run_guard_cli("arch", "--repo", str(repo), "--base", "main", "--json")
             self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+            self.assertEqual(json.loads(res_ok.stdout)["advisories"], [])
 
             _write(repo, "lib/state/brand_new.dart", "class BrandNew {}\n")
             _write(repo, "lib/state/helper_script.py", "X = 1\n")
-            res_fail = _run_guard_cli("arch", "--repo", str(repo), "--base", "main", "--json")
-            self.assertEqual(res_fail.returncode, 1)
-            report = json.loads(res_fail.stdout)
+            res_adv = _run_guard_cli("arch", "--repo", str(repo), "--base", "main", "--json")
+            # README registration is advisory telemetry only: exit 0 with clear review hints
+            self.assertEqual(res_adv.returncode, 0, res_adv.stdout + res_adv.stderr)
+            report = json.loads(res_adv.stdout)
+            self.assertTrue(report["ok"])
+            self.assertEqual(report["violations"], [])
             flagged = {
-                v["path"]
-                for v in report["violations"]
-                if v["rule"] == "readme-registration"
+                a["path"]
+                for a in report["advisories"]
+                if a["rule"] == "readme-registration"
             }
             self.assertEqual(flagged, {"lib/state/brand_new.dart", "lib/state/helper_script.py"})
 
@@ -380,6 +395,7 @@ class TestArchReadmeRegistration(unittest.TestCase):
             )
             res_fixed = _run_guard_cli("arch", "--repo", str(repo), "--base", "main", "--json")
             self.assertEqual(res_fixed.returncode, 0, res_fixed.stdout + res_fixed.stderr)
+            self.assertEqual(json.loads(res_fixed.stdout)["advisories"], [])
 
 
 class TestStressHarness(unittest.TestCase):

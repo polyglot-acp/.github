@@ -4,12 +4,12 @@ on:
   workflow_call:
     inputs:
       run_arch:
-        description: "Run zero-enumeration structural architecture checks"
+        description: "Run structural gates (cycles + new Dart part) and advisory telemetry"
         required: false
         default: true
         type: boolean
       require_zero_cycles:
-        description: "Require zero dependency cycles across the whole repository"
+        description: "Require zero dependency cycles across the whole repository (blocking)"
         required: false
         default: false
         type: boolean
@@ -19,22 +19,22 @@ on:
         default: ""
         type: string
       max_internal_fanout:
-        description: "Max internal import fan-out per changed production file"
+        description: "Advisory threshold (non-blocking): internal import fan-out per changed production file"
         required: false
         default: 15
         type: number
       max_class_fields:
-        description: "Max mutable instance fields per class"
+        description: "Advisory threshold (non-blocking): mutable instance fields per class"
         required: false
         default: 14
         type: number
       max_cognitive_complexity:
-        description: "Max cognitive complexity per function/method"
+        description: "Advisory threshold (non-blocking): cognitive complexity per function/method"
         required: false
         default: 25
         type: number
       max_function_params:
-        description: "Max parameter count per non-constructor function/method"
+        description: "Advisory threshold (non-blocking): parameter count per non-constructor function/method"
         required: false
         default: 7
         type: number
