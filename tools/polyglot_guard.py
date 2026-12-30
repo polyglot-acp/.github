@@ -1602,6 +1602,143 @@ def check_readme_registrations(
     return violations
 
 
+GITHUB_MAX_ANNOTATIONS_PER_LEVEL = 10
+PR_ADVISORY_MARKER = "<!-- polyglot-guard-advisory -->"
+
+
+def _escape_gh_data(value: str) -> str:
+    return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _escape_gh_property(value: str) -> str:
+    return _escape_gh_data(value).replace(":", "%3A").replace(",", "%2C")
+
+
+def _escape_md_cell(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("|", "\\|").replace("\r\n", "<br>").replace("\n", "<br>")
+
+
+def format_github_annotations(
+    violations: Sequence[ArchViolation],
+    advisories: Sequence[ArchViolation],
+) -> List[str]:
+    """Render GitHub Actions workflow commands (`::error` / `::notice`) with 10-per-level cap."""
+    lines: List[str] = []
+
+    def _emit_group(
+        items: Sequence[ArchViolation],
+        level: str,
+        prefix: str,
+        title_prefix: str,
+    ) -> None:
+        if not items:
+            return
+        cap = GITHUB_MAX_ANNOTATIONS_PER_LEVEL
+        truncated = len(items) > cap
+        visible = items[: cap - 1] if truncated else items
+        for item in visible:
+            props = [f"file={_escape_gh_property(item.path)}"]
+            if item.line is not None:
+                props.append(f"line={item.line}")
+            props.append(f"title={_escape_gh_property(f'{title_prefix} ({item.rule})')}")
+            msg = _escape_gh_data(f"{prefix} {item.message}")
+            lines.append(f"::{level} {','.join(props)}::{msg}")
+        if truncated:
+            omitted = len(items) - len(visible)
+            summary_title = _escape_gh_property(f"{title_prefix} summary")
+            summary_msg = _escape_gh_data(
+                f"{prefix} Showing {len(visible)} of {len(items)} {level}s "
+                f"({omitted} more omitted due to GitHub's {cap}-annotation per-step limit); "
+                "see PR comment or Job Summary for the full report."
+            )
+            lines.append(f"::{level} title={summary_title}::{summary_msg}")
+
+    _emit_group(violations, "error", "[polyglot-guard]", "polyglot-guard")
+    _emit_group(advisories, "notice", "[advisory]", "polyglot-guard advisory")
+    return lines
+
+
+def render_arch_markdown(
+    *,
+    mode: str,
+    indexed_files: int,
+    cycle_count: int,
+    changed_count: int,
+    violations: Sequence[ArchViolation],
+    advisories: Sequence[ArchViolation],
+) -> str:
+    """Render a clean Markdown report suitable for PR Sticky Comments and Job Summaries."""
+    lines: List[str] = [
+        PR_ADVISORY_MARKER,
+        f"<!-- polyglot-guard-meta blocking={len(violations)} advisories={len(advisories)} -->",
+    ]
+    if not violations and not advisories:
+        lines.extend(
+            [
+                "### Polyglot Guard — All Advisories Cleared",
+                "",
+                f"All hard structural gates passed (`mode={mode}`, `indexed_files={indexed_files}`, "
+                f"`cycles={cycle_count}`, `changed_files={changed_count}`) and no advisory telemetry hints remain.",
+                "",
+            ]
+        )
+        return "\n".join(lines)
+
+    status_label = "Blocking Gate Failed" if violations else "Passed with Advisory Telemetry"
+    lines.extend(
+        [
+            f"### Polyglot Guard — {status_label}",
+            "",
+            f"`mode={mode}` · `indexed_files={indexed_files}` · `cycles={cycle_count}` · "
+            f"`changed_files={changed_count}` · `blocking={len(violations)}` · `advisories={len(advisories)}`",
+            "",
+        ]
+    )
+
+    if violations:
+        lines.extend(
+            [
+                f"#### Blocking Gates ({len(violations)})",
+                "",
+                "| File | Rule | Details |",
+                "| --- | --- | --- |",
+            ]
+        )
+        for v in violations:
+            loc = f"{v.path}:{v.line}" if v.line else v.path
+            lines.append(
+                f"| `{_escape_md_cell(loc)}` | `{_escape_md_cell(v.rule)}` | {_escape_md_cell(v.message)} |"
+            )
+        lines.append("")
+
+    if advisories:
+        lines.extend(
+            [
+                "<details>",
+                f"<summary>Advisory Telemetry — {len(advisories)} review hint(s) (non-blocking)</summary>",
+                "",
+                "| File | Rule | Details |",
+                "| --- | --- | --- |",
+            ]
+        )
+        for a in advisories:
+            loc = f"{a.path}:{a.line}" if a.line else a.path
+            lines.append(
+                f"| `{_escape_md_cell(loc)}` | `{_escape_md_cell(a.rule)}` | {_escape_md_cell(a.message)} |"
+            )
+        lines.extend(
+            [
+                "",
+                "</details>",
+                "",
+                "_Advisory telemetry is read-only and never fails CI._",
+                "",
+            ]
+        )
+
+    return "\n".join(lines)
+
+
 def _emit_arch_report(
     args: argparse.Namespace,
     repo_root: Path,
@@ -1612,6 +1749,21 @@ def _emit_arch_report(
     violations: Sequence[ArchViolation],
     advisories: Sequence[ArchViolation],
 ) -> None:
+    mode = "zero-cycles" if args.require_zero_cycles else "incremental"
+
+    if getattr(args, "markdown_out", None):
+        md_path = Path(args.markdown_out)
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_text = render_arch_markdown(
+            mode=mode,
+            indexed_files=indexed_files,
+            cycle_count=cycle_count,
+            changed_count=changed_count,
+            violations=violations,
+            advisories=advisories,
+        )
+        md_path.write_text(md_text, encoding="utf-8", newline="\n")
+
     if args.json:
         print(
             json.dumps(
@@ -1637,7 +1789,6 @@ def _emit_arch_report(
         )
         return
 
-    mode = "zero-cycles" if args.require_zero_cycles else "incremental"
     print(
         f"[polyglot_guard arch] mode={mode} indexed_files={indexed_files} "
         f"cycles={cycle_count} changed_files={changed_count} "
@@ -1653,6 +1804,10 @@ def _emit_arch_report(
             print(f"  INFO [{a.rule}] {loc} — {a.message}")
     if not violations:
         print("[polyglot_guard arch] PASS")
+
+    if getattr(args, "github_annotations", False):
+        for ann in format_github_annotations(violations, advisories):
+            print(ann)
 
 
 def run_arch(args: argparse.Namespace) -> int:
@@ -2279,6 +2434,16 @@ def build_parser() -> argparse.ArgumentParser:
     arch_p.add_argument("--max-class-fields", type=int, default=14, help="Advisory threshold: mutable instance fields per class (default: 14)")
     arch_p.add_argument("--max-cognitive-complexity", type=int, default=25, help="Advisory threshold: cognitive complexity per function (default: 25)")
     arch_p.add_argument("--max-function-params", type=int, default=7, help="Advisory threshold: parameters per non-ctor function (default: 7)")
+    arch_p.add_argument(
+        "--github-annotations",
+        action="store_true",
+        help="Emit GitHub Actions ::error / ::notice workflow commands (capped at 10 per level)",
+    )
+    arch_p.add_argument(
+        "--markdown-out",
+        default=None,
+        help="Optional file path to write a Markdown advisory/gate report",
+    )
     arch_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON summary")
 
     stress_p = subparsers.add_parser("stress", help="Run constrained-CPU jitter stress loop.")

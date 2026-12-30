@@ -38,6 +38,11 @@ on:
         required: false
         default: 7
         type: number
+      post_pr_comment:
+        description: "Upsert sticky advisory PR comment when pull-requests: write is granted (degrades gracefully to Step Summary on 403)"
+        required: false
+        default: true
+        type: boolean
       run_stress:
         description: "Run constrained-CPU jitter stress harness on changed tests or stress_command"
         required: false
@@ -74,8 +79,9 @@ on:
         default: "main"
         type: string
 
-permissions:
-  contents: read
+# Top-level `permissions` is intentionally omitted so the `arch` job inherits the caller's
+# permissions (allowing `pull-requests: write` when granted, and degrading gracefully to
+# Step Summary + ::notice when the caller only grants `contents: read` or on fork PRs).
 
 jobs:
   arch:
@@ -112,6 +118,7 @@ jobs:
           MAX_CLASS_FIELDS: ${{ inputs.max_class_fields }}
           MAX_COGNITIVE_COMPLEXITY: ${{ inputs.max_cognitive_complexity }}
           MAX_FUNCTION_PARAMS: ${{ inputs.max_function_params }}
+          REPORT_PATH: ${{ runner.temp }}/polyglot-guard-report.md
         run: |
           import os, subprocess, sys
 
@@ -130,16 +137,106 @@ jobs:
               "--max-class-fields", str(int(float(os.environ["MAX_CLASS_FIELDS"]))),
               "--max-cognitive-complexity", str(int(float(os.environ["MAX_COGNITIVE_COMPLEXITY"]))),
               "--max-function-params", str(int(float(os.environ["MAX_FUNCTION_PARAMS"]))),
+              "--github-annotations",
+              "--markdown-out", os.environ["REPORT_PATH"],
           ]
           if os.environ["REQUIRE_ZERO_CYCLES"].lower() == "true":
               cmd.append("--require-zero-cycles")
 
           sys.exit(subprocess.call(cmd))
 
+      - name: Publish Step Summary
+        if: always()
+        shell: python
+        env:
+          REPORT_PATH: ${{ runner.temp }}/polyglot-guard-report.md
+        run: |
+          import os
+          from pathlib import Path
+
+          report = Path(os.environ["REPORT_PATH"])
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if report.is_file() and summary:
+              with open(summary, "a", encoding="utf-8") as fh:
+                  fh.write(report.read_text(encoding="utf-8"))
+                  fh.write("\n")
+
+      - name: Upsert Sticky PR Comment
+        if: ${{ always() && github.event_name == 'pull_request' && inputs.post_pr_comment }}
+        uses: actions/github-script@v7
+        env:
+          REPORT_PATH: ${{ runner.temp }}/polyglot-guard-report.md
+        with:
+          script: |
+            const fs = require('fs');
+            const reportPath = process.env.REPORT_PATH;
+            if (!reportPath || !fs.existsSync(reportPath)) {
+              core.info('No polyglot-guard markdown report found; skipping PR comment.');
+              return;
+            }
+            const body = fs.readFileSync(reportPath, 'utf8').trim();
+            const marker = '<!-- polyglot-guard-advisory -->';
+            const metaMatch = body.match(/<!--\s*polyglot-guard-meta\s+blocking=(\d+)\s+advisories=(\d+)\s*-->/);
+            const blocking = metaMatch ? Number(metaMatch[1]) : 0;
+            const advisories = metaMatch ? Number(metaMatch[2]) : 0;
+            const hasFindings = blocking > 0 || advisories > 0;
+
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            if (!issue_number) {
+              return;
+            }
+
+            try {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner,
+                repo,
+                issue_number,
+                per_page: 100,
+              });
+              const existing = comments.find((c) => c.body && c.body.includes(marker));
+
+              if (hasFindings) {
+                if (existing) {
+                  await github.rest.issues.updateComment({
+                    owner,
+                    repo,
+                    comment_id: existing.id,
+                    body,
+                  });
+                } else {
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number,
+                    body,
+                  });
+                }
+              } else if (existing) {
+                await github.rest.issues.updateComment({
+                  owner,
+                  repo,
+                  comment_id: existing.id,
+                  body,
+                });
+              } else {
+                core.info('Zero blocking findings and zero advisories; skipping new PR comment.');
+              }
+            } catch (err) {
+              const status = err && err.status ? ` (HTTP ${err.status})` : '';
+              core.notice(
+                `Polyglot Guard could not upsert PR comment${status}; ` +
+                'degraded gracefully to Job Summary. Grant `pull-requests: write` in the caller workflow ' +
+                '(non-fork PRs) to enable sticky PR comments.'
+              );
+            }
+
   stress:
     name: Flake Stress Guard
     if: ${{ inputs.run_stress }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout target repository
         uses: actions/checkout@v4

@@ -398,6 +398,102 @@ class TestArchReadmeRegistration(unittest.TestCase):
             self.assertEqual(json.loads(res_fixed.stdout)["advisories"], [])
 
 
+class TestArchGitHubReporting(unittest.TestCase):
+    def test_github_annotations_escaping_and_ten_notice_truncation(self) -> None:
+        blocking = [
+            guard.ArchViolation(
+                rule="no-new-dart-part",
+                path="lib/a:b,c%1.dart",
+                line=12,
+                message="line1\nline2 100%\r\ndone",
+            )
+        ]
+        advisories = [
+            guard.ArchViolation(
+                rule="cognitive-complexity",
+                path=f"lib/f_{i}.dart",
+                line=i + 1,
+                message=f"complexity {30 + i} (50% over)",
+            )
+            for i in range(12)
+        ]
+        anns = guard.format_github_annotations(blocking, advisories)
+        error_anns = [line for line in anns if line.startswith("::error ")]
+        notice_anns = [line for line in anns if line.startswith("::notice ")]
+        self.assertEqual(len(error_anns), 1)
+        self.assertIn("file=lib/a%3Ab%2Cc%251.dart,line=12", error_anns[0])
+        self.assertIn("line1%0Aline2 100%25%0D%0Adone", error_anns[0])
+
+        # GitHub Actions caps per-step notices at 10: 9 details + 1 summary notice
+        self.assertEqual(len(notice_anns), 10)
+        self.assertIn("Showing 9 of 12 notices (3 more omitted", notice_anns[-1])
+
+    def test_cli_github_annotations_and_markdown_out_zero_and_nonzero_findings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            md_path = Path(tmp) / "out" / "report.md"
+            repo.mkdir()
+            _init_git_repo(repo)
+            _write(repo, "pubspec.yaml", "name: gh_report_demo\n")
+            _write(repo, "lib/README.md", "# Lib\n- `base.dart`\n")
+            _write(repo, "lib/base.dart", "class Base {}\n")
+            _commit_all(repo, "base")
+            _git(repo, "checkout", "-b", "feat/report")
+
+            # Clean state: 0 blocking, 0 advisories -> exit 0, no annotations, All Clear markdown
+            res_clean = _run_guard_cli(
+                "arch",
+                "--repo", str(repo),
+                "--base", "main",
+                "--github-annotations",
+                "--markdown-out", str(md_path),
+            )
+            self.assertEqual(res_clean.returncode, 0, res_clean.stdout + res_clean.stderr)
+            self.assertNotIn("::error ", res_clean.stdout)
+            self.assertNotIn("::notice ", res_clean.stdout)
+            clean_md = md_path.read_text(encoding="utf-8")
+            self.assertIn("<!-- polyglot-guard-advisory -->", clean_md)
+            self.assertIn("<!-- polyglot-guard-meta blocking=0 advisories=0 -->", clean_md)
+            self.assertIn("All Advisories Cleared", clean_md)
+            self.assertNotIn("<details>", clean_md)
+
+            # Advisory-only state (unlisted new file): exit 0, ::notice emitted, collapsible <details> table
+            _write(repo, "lib/unlisted.dart", "class Unlisted {}\n")
+            res_adv = _run_guard_cli(
+                "arch",
+                "--repo", str(repo),
+                "--base", "main",
+                "--github-annotations",
+                "--markdown-out", str(md_path),
+            )
+            self.assertEqual(res_adv.returncode, 0, res_adv.stdout + res_adv.stderr)
+            self.assertIn("::notice file=lib/unlisted.dart", res_adv.stdout)
+            self.assertNotIn("::error ", res_adv.stdout)
+            adv_md = md_path.read_text(encoding="utf-8")
+            self.assertIn("<!-- polyglot-guard-advisory -->", adv_md)
+            self.assertIn("<!-- polyglot-guard-meta blocking=0 advisories=1 -->", adv_md)
+            self.assertIn("<details>", adv_md)
+            self.assertIn("lib/unlisted.dart", adv_md)
+            self.assertIn("readme-registration", adv_md)
+
+            # Blocking state (handwritten part): exit 1, ::error + ::notice emitted, both sections in markdown
+            _write(repo, "lib/unlisted.dart", "part 'split.dart';\nclass Unlisted {}\n")
+            res_blk = _run_guard_cli(
+                "arch",
+                "--repo", str(repo),
+                "--base", "main",
+                "--github-annotations",
+                "--markdown-out", str(md_path),
+            )
+            self.assertEqual(res_blk.returncode, 1)
+            self.assertIn("::error file=lib/unlisted.dart,line=1", res_blk.stdout)
+            self.assertIn("::notice file=lib/unlisted.dart", res_blk.stdout)
+            blk_md = md_path.read_text(encoding="utf-8")
+            self.assertIn("<!-- polyglot-guard-meta blocking=1 advisories=1 -->", blk_md)
+            self.assertIn("Blocking Gates (1)", blk_md)
+            self.assertIn("<details>", blk_md)
+
+
 class TestStressHarness(unittest.TestCase):
     def test_seed_injection_for_dart_flutter_go_and_vitest(self) -> None:
         self.assertEqual(
