@@ -1,0 +1,48 @@
+name: Guard Tooling CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "tools/**"
+      - ".github/workflows/reusable-guard.yml"
+      - ".github/workflows/guard-ci.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "tools/**"
+      - ".github/workflows/reusable-guard.yml"
+      - ".github/workflows/guard-ci.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: guard-ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  unit-tests:
+    name: polyglot_guard tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run polyglot_guard unit test suite
+        run: python -m unittest discover -s tools -p "test_*.py" -v
+
+      - name: Self-check repository with polyglot_guard arch
+        if: matrix.os == 'ubuntu-latest'
+        run: python tools/polyglot_guard.py arch --repo . --base origin/main --require-zero-cycles

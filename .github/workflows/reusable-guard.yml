@@ -1,0 +1,315 @@
+name: Reusable Engineering Guard
+
+on:
+  workflow_call:
+    inputs:
+      run_arch:
+        description: "Run structural gates (cycles + new Dart part) and advisory telemetry"
+        required: false
+        default: true
+        type: boolean
+      require_zero_cycles:
+        description: "Require zero dependency cycles across the whole repository (blocking)"
+        required: false
+        default: false
+        type: boolean
+      base_ref:
+        description: "Git base ref for incremental diff checks (defaults to origin/<base_ref> or origin/main)"
+        required: false
+        default: ""
+        type: string
+      max_internal_fanout:
+        description: "Advisory threshold (non-blocking): internal import fan-out per changed production file"
+        required: false
+        default: 15
+        type: number
+      max_class_fields:
+        description: "Advisory threshold (non-blocking): mutable instance fields per class"
+        required: false
+        default: 14
+        type: number
+      max_cognitive_complexity:
+        description: "Advisory threshold (non-blocking): cognitive complexity per function/method"
+        required: false
+        default: 25
+        type: number
+      max_function_params:
+        description: "Advisory threshold (non-blocking): parameter count per non-constructor function/method"
+        required: false
+        default: 7
+        type: number
+      post_pr_comment:
+        description: "Upsert sticky advisory PR comment when pull-requests: write is granted (degrades gracefully to Step Summary on 403)"
+        required: false
+        default: true
+        type: boolean
+      run_stress:
+        description: "Run constrained-CPU jitter stress harness on changed tests or stress_command"
+        required: false
+        default: false
+        type: boolean
+      stress_runs:
+        description: "Number of stress iterations"
+        required: false
+        default: 5
+        type: number
+      stress_cpus:
+        description: "Number of logical CPUs to pin test subprocesses to"
+        required: false
+        default: 2
+        type: number
+      stress_jitter:
+        description: "Enable controlled background CPU + fsync contention"
+        required: false
+        default: true
+        type: boolean
+      stress_command:
+        description: "Optional custom command to stress-run (auto-discovers changed tests when empty)"
+        required: false
+        default: ""
+        type: string
+      toolchain:
+        description: "Optional runtime setup for stress job: none, flutter, go, or node"
+        required: false
+        default: "none"
+        type: string
+      guard_ref:
+        description: "Ref of polyglot-acp/.github to load tools/polyglot_guard.py from"
+        required: false
+        default: "main"
+        type: string
+
+# Top-level `permissions` is intentionally omitted so the `arch` job inherits the caller's
+# permissions (allowing `pull-requests: write` when granted, and degrading gracefully to
+# Step Summary + ::notice when the caller only grants `contents: read` or on fork PRs).
+
+jobs:
+  arch:
+    name: Architecture Guard
+    if: ${{ inputs.run_arch }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checkout polyglot_guard tooling
+        uses: actions/checkout@v4
+        with:
+          repository: polyglot-acp/.github
+          ref: ${{ inputs.guard_ref }}
+          path: .polyglot-guard-tools
+          sparse-checkout: |
+            tools
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run polyglot_guard arch
+        shell: python
+        env:
+          INPUT_BASE_REF: ${{ inputs.base_ref }}
+          GITHUB_BASE_REF_NAME: ${{ github.base_ref }}
+          REQUIRE_ZERO_CYCLES: ${{ inputs.require_zero_cycles }}
+          MAX_INTERNAL_FANOUT: ${{ inputs.max_internal_fanout }}
+          MAX_CLASS_FIELDS: ${{ inputs.max_class_fields }}
+          MAX_COGNITIVE_COMPLEXITY: ${{ inputs.max_cognitive_complexity }}
+          MAX_FUNCTION_PARAMS: ${{ inputs.max_function_params }}
+          REPORT_PATH: ${{ runner.temp }}/polyglot-guard-report.md
+        run: |
+          import os, subprocess, sys
+
+          base_ref = os.environ["INPUT_BASE_REF"].strip()
+          if not base_ref:
+              gh_base = os.environ["GITHUB_BASE_REF_NAME"].strip()
+              base_ref = f"origin/{gh_base}" if gh_base else "origin/main"
+
+          cmd = [
+              sys.executable,
+              ".polyglot-guard-tools/tools/polyglot_guard.py",
+              "arch",
+              "--repo", ".",
+              "--base", base_ref,
+              "--max-internal-fanout", str(int(float(os.environ["MAX_INTERNAL_FANOUT"]))),
+              "--max-class-fields", str(int(float(os.environ["MAX_CLASS_FIELDS"]))),
+              "--max-cognitive-complexity", str(int(float(os.environ["MAX_COGNITIVE_COMPLEXITY"]))),
+              "--max-function-params", str(int(float(os.environ["MAX_FUNCTION_PARAMS"]))),
+              "--github-annotations",
+              "--markdown-out", os.environ["REPORT_PATH"],
+          ]
+          if os.environ["REQUIRE_ZERO_CYCLES"].lower() == "true":
+              cmd.append("--require-zero-cycles")
+
+          sys.exit(subprocess.call(cmd))
+
+      - name: Publish Step Summary
+        if: always()
+        shell: python
+        env:
+          REPORT_PATH: ${{ runner.temp }}/polyglot-guard-report.md
+        run: |
+          import os
+          from pathlib import Path
+
+          report = Path(os.environ["REPORT_PATH"])
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if report.is_file() and summary:
+              with open(summary, "a", encoding="utf-8") as fh:
+                  fh.write(report.read_text(encoding="utf-8"))
+                  fh.write("\n")
+
+      - name: Upsert Sticky PR Comment
+        if: ${{ always() && github.event_name == 'pull_request' && inputs.post_pr_comment }}
+        uses: actions/github-script@v7
+        env:
+          REPORT_PATH: ${{ runner.temp }}/polyglot-guard-report.md
+        with:
+          script: |
+            const fs = require('fs');
+            const reportPath = process.env.REPORT_PATH;
+            if (!reportPath || !fs.existsSync(reportPath)) {
+              core.info('No polyglot-guard markdown report found; skipping PR comment.');
+              return;
+            }
+            const body = fs.readFileSync(reportPath, 'utf8').trim();
+            const marker = '<!-- polyglot-guard-advisory -->';
+            const metaMatch = body.match(/<!--\s*polyglot-guard-meta\s+blocking=(\d+)\s+advisories=(\d+)\s*-->/);
+            const blocking = metaMatch ? Number(metaMatch[1]) : 0;
+            const advisories = metaMatch ? Number(metaMatch[2]) : 0;
+            const hasFindings = blocking > 0 || advisories > 0;
+
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            if (!issue_number) {
+              return;
+            }
+
+            try {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner,
+                repo,
+                issue_number,
+                per_page: 100,
+              });
+              const existing = comments.find((c) => c.body && c.body.includes(marker));
+
+              if (hasFindings) {
+                if (existing) {
+                  await github.rest.issues.updateComment({
+                    owner,
+                    repo,
+                    comment_id: existing.id,
+                    body,
+                  });
+                } else {
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number,
+                    body,
+                  });
+                }
+              } else if (existing) {
+                await github.rest.issues.updateComment({
+                  owner,
+                  repo,
+                  comment_id: existing.id,
+                  body,
+                });
+              } else {
+                core.info('Zero blocking findings and zero advisories; skipping new PR comment.');
+              }
+            } catch (err) {
+              const status = err && err.status ? ` (HTTP ${err.status})` : '';
+              core.notice(
+                `Polyglot Guard could not upsert PR comment${status}; ` +
+                'degraded gracefully to Job Summary. Grant `pull-requests: write` in the caller workflow ' +
+                '(non-fork PRs) to enable sticky PR comments.'
+              );
+            }
+
+  stress:
+    name: Flake Stress Guard
+    if: ${{ inputs.run_stress }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout target repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checkout polyglot_guard tooling
+        uses: actions/checkout@v4
+        with:
+          repository: polyglot-acp/.github
+          ref: ${{ inputs.guard_ref }}
+          path: .polyglot-guard-tools
+          sparse-checkout: |
+            tools
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Flutter / Dart SDK
+        if: ${{ inputs.toolchain == 'flutter' }}
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Set up Go
+        if: ${{ inputs.toolchain == 'go' }}
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js
+        if: ${{ inputs.toolchain == 'node' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Run polyglot_guard stress
+        shell: python
+        env:
+          INPUT_BASE_REF: ${{ inputs.base_ref }}
+          GITHUB_BASE_REF_NAME: ${{ github.base_ref }}
+          STRESS_RUNS: ${{ inputs.stress_runs }}
+          STRESS_CPUS: ${{ inputs.stress_cpus }}
+          STRESS_JITTER: ${{ inputs.stress_jitter }}
+          STRESS_COMMAND: ${{ inputs.stress_command }}
+        run: |
+          import os, shlex, subprocess, sys
+
+          base_ref = os.environ["INPUT_BASE_REF"].strip()
+          if not base_ref:
+              gh_base = os.environ["GITHUB_BASE_REF_NAME"].strip()
+              base_ref = f"origin/{gh_base}" if gh_base else "origin/main"
+
+          cmd = [
+              sys.executable,
+              ".polyglot-guard-tools/tools/polyglot_guard.py",
+              "stress",
+              "--repo", ".",
+              "--base", base_ref,
+              "--runs", str(int(float(os.environ["STRESS_RUNS"]))),
+              "--cpus", str(int(float(os.environ["STRESS_CPUS"]))),
+          ]
+          if os.environ["STRESS_JITTER"].lower() == "true":
+              cmd.append("--jitter")
+
+          custom = os.environ["STRESS_COMMAND"].strip()
+          if custom:
+              cmd.append("--")
+              cmd.extend(shlex.split(custom))
+
+          sys.exit(subprocess.call(cmd))
