@@ -483,6 +483,26 @@ def extract_dart_packages(file_map: Dict[str, str]) -> Dict[str, str]:
     return pkg_map
 
 
+def resolve_dart_uri_path(src_file: str, uri: str, pkg_map: Dict[str, str]) -> str:
+    """Resolve a Dart relative or intra-repo package: URI to a normalized repo path."""
+    cleaned = uri.strip().replace("\\", "/")
+    if not cleaned or cleaned.startswith("dart:"):
+        return cleaned
+    if cleaned.startswith("package:"):
+        rest = cleaned[len("package:") :]
+        if "/" in rest:
+            pkg_name, subpath = rest.split("/", 1)
+            lib_dir = pkg_map.get(pkg_name)
+            if lib_dir:
+                return normalize_rel_path(posixpath.normpath(posixpath.join(lib_dir, subpath)))
+        return cleaned
+    if ":" in cleaned:
+        return cleaned
+    return normalize_rel_path(
+        posixpath.normpath(posixpath.join(posixpath.dirname(normalize_rel_path(src_file)), cleaned))
+    )
+
+
 def resolve_dart_uri(
     src_file: str,
     uri: str,
@@ -654,12 +674,53 @@ def find_tarjan_cycles(graph: Dict[str, Set[str]]) -> List[Tuple[str, ...]]:
     return cycles
 
 
+def build_rename_map(changes: Sequence[ChangedFile]) -> Dict[str, str]:
+    """Return old_path -> new_path mapping for git-detected renames (`R`)."""
+    return {
+        ch.old_path: ch.path
+        for ch in changes
+        if ch.status == "R" and ch.old_path
+    }
+
+
+def map_base_path_to_head(
+    base_path: str,
+    rename_map: Dict[str, str],
+    renamed_targets: Optional[Set[str]] = None,
+) -> Optional[str]:
+    """Injectively map a BASE file path to its corresponding HEAD path.
+
+    Returns `None` when another renamed file overwrote `base_path` while the
+    original file at `base_path` was deleted (not itself renamed elsewhere),
+    preventing unrelated files from inheriting the deleted file's baseline.
+    """
+    if not rename_map:
+        return base_path
+    if base_path in rename_map:
+        return rename_map[base_path]
+    targets = renamed_targets if renamed_targets is not None else set(rename_map.values())
+    if base_path in targets:
+        return None
+    return base_path
+
+
 def find_new_or_expanded_cycles(
     base_cycles: Sequence[Tuple[str, ...]],
     head_cycles: Sequence[Tuple[str, ...]],
+    rename_map: Optional[Dict[str, str]] = None,
 ) -> List[Tuple[str, ...]]:
     """Return any cycle in HEAD that is not a subset of an existing cycle in BASE."""
-    base_sets = [set(c) for c in base_cycles]
+    rmap = rename_map or {}
+    renamed_targets = set(rmap.values()) if rmap else set()
+    base_sets: List[Set[str]] = []
+    for cycle in base_cycles:
+        mapped_nodes: Set[str] = set()
+        for node in cycle:
+            mapped = map_base_path_to_head(node, rmap, renamed_targets)
+            if mapped is not None:
+                mapped_nodes.add(mapped)
+        if mapped_nodes:
+            base_sets.append(mapped_nodes)
     return [hc for hc in head_cycles if not any(set(hc) <= bset for bset in base_sets)]
 
 
@@ -673,10 +734,12 @@ DART_PART_DIRECTIVE_RE = re.compile(
 )
 
 
-def extract_handwritten_dart_parts(content: str) -> List[Tuple[int, str]]:
-    """Return (1-based line, normalized directive) for non-generated Dart `part`/`part of`."""
+def _extract_handwritten_dart_part_entries(
+    content: str,
+) -> List[Tuple[int, str, str, Optional[str], Optional[str]]]:
+    """Return (line_no, display_directive, kind, uri, lib_name) for handwritten Dart parts."""
     masked = mask_comments_and_strings(content, "dart")
-    results: List[Tuple[int, str]] = []
+    results: List[Tuple[int, str, str, Optional[str], Optional[str]]] = []
     for match in DART_PART_DIRECTIVE_RE.finditer(masked):
         is_part_of = match.group(1) is not None
         uri = content[match.start(2) : match.end(2)] if match.group(2) is not None else None
@@ -686,6 +749,7 @@ def extract_handwritten_dart_parts(content: str) -> List[Tuple[int, str]]:
         if not is_part_of and uri is not None and is_generated_path(uri):
             continue
         line_no = masked.count("\n", 0, match.start()) + 1
+        kind = "part_of" if is_part_of else "part"
         directive = (
             f"part of '{uri}'"
             if is_part_of and uri
@@ -693,20 +757,83 @@ def extract_handwritten_dart_parts(content: str) -> List[Tuple[int, str]]:
             if is_part_of and lib_name
             else f"part '{uri}'"
         )
-        results.append((line_no, directive))
+        results.append((line_no, directive, kind, uri, lib_name))
     return results
 
 
+def extract_handwritten_dart_parts(content: str) -> List[Tuple[int, str]]:
+    """Return (1-based line, normalized directive) for non-generated Dart `part`/`part of`."""
+    return [
+        (line_no, directive)
+        for line_no, directive, _, _, _ in _extract_handwritten_dart_part_entries(content)
+    ]
+
+
+def _canonical_dart_part_key(
+    kind: str,
+    uri: Optional[str],
+    lib_name: Optional[str],
+    *,
+    src_path: Optional[str],
+    pkg_map: Optional[Dict[str, str]],
+    rename_map: Optional[Dict[str, str]] = None,
+    renamed_targets: Optional[Set[str]] = None,
+) -> Optional[Tuple[str, str]]:
+    if uri is not None:
+        target = (
+            resolve_dart_uri_path(src_path, uri, pkg_map or {})
+            if src_path is not None
+            else uri.strip().replace("\\", "/")
+        )
+        if rename_map:
+            mapped = map_base_path_to_head(target, rename_map, renamed_targets)
+            if mapped is None:
+                return None
+            target = mapped
+        return (kind, target)
+    return (f"{kind}_lib", lib_name or "")
+
+
 def find_added_dart_parts(
-    base_content: Optional[str], head_content: str
+    base_content: Optional[str],
+    head_content: str,
+    *,
+    base_path: Optional[str] = None,
+    head_path: Optional[str] = None,
+    base_pkg_map: Optional[Dict[str, str]] = None,
+    head_pkg_map: Optional[Dict[str, str]] = None,
+    rename_map: Optional[Dict[str, str]] = None,
 ) -> List[Tuple[int, str]]:
-    base_counts = Counter(
-        d for _, d in (extract_handwritten_dart_parts(base_content) if base_content else [])
-    )
+    rmap = rename_map or {}
+    renamed_targets = set(rmap.values()) if rmap else set()
+    base_counts: Counter[Tuple[str, str]] = Counter()
+    if base_content:
+        for _, _, kind, uri, lib_name in _extract_handwritten_dart_part_entries(base_content):
+            key = _canonical_dart_part_key(
+                kind,
+                uri,
+                lib_name,
+                src_path=base_path,
+                pkg_map=base_pkg_map,
+                rename_map=rmap,
+                renamed_targets=renamed_targets,
+            )
+            if key is not None:
+                base_counts[key] += 1
+
     added: List[Tuple[int, str]] = []
-    for line_no, directive in extract_handwritten_dart_parts(head_content):
-        if base_counts[directive] > 0:
-            base_counts[directive] -= 1
+    for line_no, directive, kind, uri, lib_name in _extract_handwritten_dart_part_entries(
+        head_content
+    ):
+        key = _canonical_dart_part_key(
+            kind,
+            uri,
+            lib_name,
+            src_path=head_path,
+            pkg_map=head_pkg_map,
+        )
+        if key is not None and base_counts[key] > 0:
+            base_counts[key] -= 1
         else:
             added.append((line_no, directive))
     return added
@@ -1391,6 +1518,7 @@ def _check_cycles(
     *,
     require_zero_cycles: bool,
     has_base: bool,
+    rename_map: Optional[Dict[str, str]] = None,
 ) -> List[ArchViolation]:
     violations: List[ArchViolation] = []
     if require_zero_cycles:
@@ -1414,7 +1542,9 @@ def _check_cycles(
                 )
             )
     elif has_base:
-        for cycle in find_new_or_expanded_cycles(base_cycles, head_cycles):
+        for cycle in find_new_or_expanded_cycles(
+            base_cycles, head_cycles, rename_map=rename_map
+        ):
             violations.append(
                 ArchViolation(
                     rule="import-cycle-regression",
@@ -1435,6 +1565,7 @@ def _check_dart_parts(
     changes: Sequence[ChangedFile],
     head_files: Dict[str, str],
     base_files: Dict[str, str],
+    rename_map: Optional[Dict[str, str]] = None,
 ) -> List[ArchViolation]:
     dart_changes = [
         ch
@@ -1447,9 +1578,12 @@ def _check_dart_parts(
     missing_base = [
         ch.old_path or ch.path
         for ch in dart_changes
-        if ch.status != "A" and (ch.old_path or ch.path) not in base_files
+        if ch.status not in ("A", "C") and (ch.old_path or ch.path) not in base_files
     ]
     extra_base = git_repo.batch_read_blobs(base_commit, missing_base)
+    base_pkg_map = extract_dart_packages(base_files)
+    head_pkg_map = extract_dart_packages(head_files)
+    rmap = rename_map if rename_map is not None else build_rename_map(changes)
 
     violations: List[ArchViolation] = []
     for ch in dart_changes:
@@ -1464,10 +1598,18 @@ def _check_dart_parts(
         base_lookup = ch.old_path or ch.path
         base_text = (
             None
-            if ch.status == "A"
+            if ch.status in ("A", "C")
             else base_files.get(base_lookup, extra_base.get(base_lookup))
         )
-        for line_no, directive in find_added_dart_parts(base_text, head_text):
+        for line_no, directive in find_added_dart_parts(
+            base_text,
+            head_text,
+            base_path=base_lookup,
+            head_path=ch.path,
+            base_pkg_map=base_pkg_map,
+            head_pkg_map=head_pkg_map,
+            rename_map=rmap,
+        ):
             violations.append(
                 ArchViolation(
                     rule="no-new-dart-part",
@@ -1503,7 +1645,7 @@ def _check_structural_metrics(
 
         base_key = ch.old_path or ch.path
         base_m: Optional[FileStructureMetrics] = None
-        if ch.status != "A" and base_key in base_files:
+        if ch.status not in ("A", "C") and base_key in base_files:
             base_m = analyze_file_structure(
                 base_key, base_files[base_key], len(base_graph.get(base_key, set()))
             )
@@ -1838,11 +1980,13 @@ def run_arch(args: argparse.Namespace) -> int:
     base_graph: Dict[str, Set[str]] = {}
     base_cycles: List[Tuple[str, ...]] = []
     changes: List[ChangedFile] = []
+    rename_map: Dict[str, str] = {}
     if base_commit is not None:
         base_files = read_base_relevant_files(git_repo, base_commit)
         base_graph = build_dependency_graph(base_files)
         base_cycles = find_tarjan_cycles(base_graph)
         changes = git_repo.changed_files(base_commit)
+        rename_map = build_rename_map(changes)
 
     # Hard-blocking gates (strictly 2 invariants: dependency cycles + new handwritten Dart parts)
     violations: List[ArchViolation] = []
@@ -1853,12 +1997,21 @@ def run_arch(args: argparse.Namespace) -> int:
             base_cycles,
             require_zero_cycles=bool(args.require_zero_cycles),
             has_base=base_commit is not None,
+            rename_map=rename_map,
         )
     )
     advisories: List[ArchViolation] = []
     if base_commit is not None:
         violations.extend(
-            _check_dart_parts(repo_root, git_repo, base_commit, changes, head_files, base_files)
+            _check_dart_parts(
+                repo_root,
+                git_repo,
+                base_commit,
+                changes,
+                head_files,
+                base_files,
+                rename_map=rename_map,
+            )
         )
         # Advisory-only telemetry (review hints; never causes non-zero exit)
         advisories.extend(

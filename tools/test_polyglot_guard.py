@@ -154,6 +154,198 @@ class TestArchCyclesAndParsing(unittest.TestCase):
             self.assertEqual(res.returncode, 2)
             self.assertIn("unable to resolve base ref", res.stderr)
 
+    def test_rename_in_existing_cycle_passes_but_expansion_or_new_cycle_at_old_path_fails(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_git_repo(repo)
+            _write(repo, "pubspec.yaml", "name: rename_cycle_demo\n")
+            _write(
+                repo,
+                "lib/a.dart",
+                (
+                    "import 'b.dart';\n"
+                    "class Alpha {\n"
+                    "  final String label = 'alpha-cycle-node';\n"
+                    "  int compute(int x) => x + 1;\n"
+                    "}\n"
+                ),
+            )
+            _write(
+                repo,
+                "lib/b.dart",
+                (
+                    "import 'a.dart';\n"
+                    "class Beta {\n"
+                    "  final String label = 'beta-cycle-node';\n"
+                    "  int compute(int x) => x + 2;\n"
+                    "}\n"
+                ),
+            )
+            _write(repo, "lib/c.dart", "class Gamma { int value = 3; }\n")
+            _commit_all(repo, "base with 2-node cycle a<->b")
+            _git(repo, "checkout", "-b", "feat/rename-cycle")
+
+            # 1. Pure rename of cycle member a.dart -> a_renamed.dart (imports updated) => PASS
+            _git(repo, "mv", "lib/a.dart", "lib/a_renamed.dart")
+            _write(
+                repo,
+                "lib/b.dart",
+                (
+                    "import 'a_renamed.dart';\n"
+                    "class Beta {\n"
+                    "  final String label = 'beta-cycle-node';\n"
+                    "  int compute(int x) => x + 2;\n"
+                    "}\n"
+                ),
+            )
+            _commit_all(repo, "rename a.dart -> a_renamed.dart")
+
+            res_renamed = _run_guard_cli("arch", "--repo", str(repo), "--base", "main", "--json")
+            self.assertEqual(res_renamed.returncode, 0, res_renamed.stdout + res_renamed.stderr)
+            renamed_report = json.loads(res_renamed.stdout)
+            self.assertEqual(renamed_report["violations"], [])
+            self.assertEqual(renamed_report["cycle_count"], 1)
+
+            # 2. Cross-directory move of renamed cycle member => still PASS
+            (repo / "lib/sub").mkdir(parents=True, exist_ok=True)
+            _git(repo, "mv", "lib/a_renamed.dart", "lib/sub/a_moved.dart")
+            _write(
+                repo,
+                "lib/sub/a_moved.dart",
+                (
+                    "import '../b.dart';\n"
+                    "class Alpha {\n"
+                    "  final String label = 'alpha-cycle-node';\n"
+                    "  int compute(int x) => x + 1;\n"
+                    "}\n"
+                ),
+            )
+            _write(
+                repo,
+                "lib/b.dart",
+                (
+                    "import 'sub/a_moved.dart';\n"
+                    "class Beta {\n"
+                    "  final String label = 'beta-cycle-node';\n"
+                    "  int compute(int x) => x + 2;\n"
+                    "}\n"
+                ),
+            )
+            res_moved = _run_guard_cli("arch", "--repo", str(repo), "--base", "main", "--json")
+            self.assertEqual(res_moved.returncode, 0, res_moved.stdout + res_moved.stderr)
+            self.assertEqual(json.loads(res_moved.stdout)["violations"], [])
+
+            # 3. Rename + pull new node c.dart into the cycle (a_moved -> b -> c -> a_moved) => FAIL
+            _write(
+                repo,
+                "lib/b.dart",
+                (
+                    "import 'c.dart';\n"
+                    "class Beta {\n"
+                    "  final String label = 'beta-cycle-node';\n"
+                    "  int compute(int x) => x + 2;\n"
+                    "}\n"
+                ),
+            )
+            _write(repo, "lib/c.dart", "import 'sub/a_moved.dart';\nclass Gamma { int value = 3; }\n")
+            res_expanded = _run_guard_cli("arch", "--repo", str(repo), "--base", "main", "--json")
+            self.assertEqual(res_expanded.returncode, 1, res_expanded.stdout + res_expanded.stderr)
+            exp_report = json.loads(res_expanded.stdout)
+            self.assertIn(
+                "import-cycle-regression", [v["rule"] for v in exp_report["violations"]]
+            )
+
+            # 4. Decouple a_moved but introduce a brand-new lib/a.dart cycling with b.dart => FAIL
+            _write(repo, "lib/c.dart", "class Gamma { int value = 3; }\n")
+            _write(
+                repo,
+                "lib/sub/a_moved.dart",
+                (
+                    "class Alpha {\n"
+                    "  final String label = 'alpha-cycle-node';\n"
+                    "  int compute(int x) => x + 1;\n"
+                    "}\n"
+                ),
+            )
+            _write(repo, "lib/a.dart", "import 'b.dart';\nclass BrandNewA {}\n")
+            _write(
+                repo,
+                "lib/b.dart",
+                (
+                    "import 'a.dart';\n"
+                    "class Beta {\n"
+                    "  final String label = 'beta-cycle-node';\n"
+                    "  int compute(int x) => x + 2;\n"
+                    "}\n"
+                ),
+            )
+            res_new_at_old = _run_guard_cli("arch", "--repo", str(repo), "--base", "main", "--json")
+            self.assertEqual(
+                res_new_at_old.returncode, 1, res_new_at_old.stdout + res_new_at_old.stderr
+            )
+            self.assertIn(
+                "import-cycle-regression",
+                [v["rule"] for v in json.loads(res_new_at_old.stdout)["violations"]],
+            )
+
+    def test_injective_rename_mapping_handles_swaps_chains_and_overwrites(self) -> None:
+        # Swap a <-> b: both identities preserved simultaneously
+        swap = {"lib/a.dart": "lib/b.dart", "lib/b.dart": "lib/a.dart"}
+        self.assertEqual(
+            guard.find_new_or_expanded_cycles(
+                [("lib/a.dart", "lib/b.dart")],
+                [("lib/a.dart", "lib/b.dart")],
+                rename_map=swap,
+            ),
+            [],
+        )
+
+        # Chain a -> b, b -> c: base cycle {a, b} remaps to {b, c}
+        chain = {"lib/a.dart": "lib/b.dart", "lib/b.dart": "lib/c.dart"}
+        self.assertEqual(
+            guard.find_new_or_expanded_cycles(
+                [("lib/a.dart", "lib/b.dart")],
+                [("lib/b.dart", "lib/c.dart")],
+                rename_map=chain,
+            ),
+            [],
+        )
+        self.assertEqual(
+            guard.find_new_or_expanded_cycles(
+                [("lib/a.dart", "lib/b.dart")],
+                [("lib/a.dart", "lib/b.dart")],
+                rename_map=chain,
+            ),
+            [("lib/a.dart", "lib/b.dart")],
+        )
+
+        # Overwrite y -> x (old x deleted, unrelated y moved onto x): old x must NOT alias HEAD x
+        overwrite = {"lib/y.dart": "lib/x.dart"}
+        self.assertIsNone(guard.map_base_path_to_head("lib/x.dart", overwrite))
+        self.assertEqual(guard.map_base_path_to_head("lib/y.dart", overwrite), "lib/x.dart")
+        self.assertEqual(
+            guard.find_new_or_expanded_cycles(
+                [("lib/b.dart", "lib/x.dart")],
+                [("lib/b.dart", "lib/x.dart")],
+                rename_map=overwrite,
+            ),
+            [("lib/b.dart", "lib/x.dart")],
+        )
+        self.assertEqual(
+            len(
+                guard.find_added_dart_parts(
+                    "part 'x.dart';\n",
+                    "part 'x.dart';\n",
+                    base_path="lib/root.dart",
+                    head_path="lib/root.dart",
+                    rename_map=overwrite,
+                )
+            ),
+            1,
+        )
+
 
 class TestArchDartPartGuard(unittest.TestCase):
     def test_blocks_new_handwritten_part_and_exempts_generated(self) -> None:
@@ -195,6 +387,229 @@ class TestArchDartPartGuard(unittest.TestCase):
                 v for v in report["violations"] if v["rule"] == "no-new-dart-part"
             ]
             self.assertEqual(len(part_violations), 2, report)
+
+    def test_rename_existing_dart_part_parent_and_child_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_git_repo(repo)
+            _write(repo, "pubspec.yaml", "name: part_rename_demo\n")
+            _write(
+                repo,
+                "lib/screens/chat_screen.dart",
+                (
+                    "part 'chat_screen_header.dart';\n"
+                    "part 'sub/chat_screen_footer.dart';\n"
+                    "class ChatScreen {\n"
+                    "  final String title = 'chat-screen-root';\n"
+                    "  int renderCount() => 1;\n"
+                    "}\n"
+                ),
+            )
+            _write(
+                repo,
+                "lib/screens/chat_screen_header.dart",
+                (
+                    "part of 'chat_screen.dart';\n"
+                    "extension ChatScreenHeader on ChatScreen {\n"
+                    "  String headerLabel() => 'header';\n"
+                    "}\n"
+                ),
+            )
+            _write(
+                repo,
+                "lib/screens/sub/chat_screen_footer.dart",
+                (
+                    "part of '../chat_screen.dart';\n"
+                    "extension ChatScreenFooter on ChatScreen {\n"
+                    "  String footerLabel() => 'footer';\n"
+                    "}\n"
+                ),
+            )
+            _commit_all(repo, "base with legacy handwritten parts")
+            _git(repo, "checkout", "-b", "feat/rename-parts")
+
+            # 1. Rename parent library in-place and update both children's `part of` => PASS
+            _git(repo, "mv", "lib/screens/chat_screen.dart", "lib/screens/chat_view.dart")
+            _write(
+                repo,
+                "lib/screens/chat_screen_header.dart",
+                (
+                    "part of 'chat_view.dart';\n"
+                    "extension ChatScreenHeader on ChatScreen {\n"
+                    "  String headerLabel() => 'header';\n"
+                    "}\n"
+                ),
+            )
+            _write(
+                repo,
+                "lib/screens/sub/chat_screen_footer.dart",
+                (
+                    "part of '../chat_view.dart';\n"
+                    "extension ChatScreenFooter on ChatScreen {\n"
+                    "  String footerLabel() => 'footer';\n"
+                    "}\n"
+                ),
+            )
+            _commit_all(repo, "rename parent library")
+
+            res_parent = _run_guard_cli("arch", "--repo", str(repo), "--base", "main", "--json")
+            self.assertEqual(res_parent.returncode, 0, res_parent.stdout + res_parent.stderr)
+            self.assertEqual(json.loads(res_parent.stdout)["violations"], [])
+
+            # 2. Move parent across dirs + rename child + mix relative & package: URIs => PASS
+            (repo / "lib/features/chat").mkdir(parents=True, exist_ok=True)
+            _git(repo, "mv", "lib/screens/chat_view.dart", "lib/features/chat/chat_view.dart")
+            _git(
+                repo,
+                "mv",
+                "lib/screens/chat_screen_header.dart",
+                "lib/features/chat/chat_header.dart",
+            )
+            _write(
+                repo,
+                "lib/features/chat/chat_view.dart",
+                (
+                    "part 'chat_header.dart';\n"
+                    "part '../../screens/sub/chat_screen_footer.dart';\n"
+                    "class ChatScreen {\n"
+                    "  final String title = 'chat-screen-root';\n"
+                    "  int renderCount() => 1;\n"
+                    "}\n"
+                ),
+            )
+            _write(
+                repo,
+                "lib/features/chat/chat_header.dart",
+                (
+                    "part of 'chat_view.dart';\n"
+                    "extension ChatScreenHeader on ChatScreen {\n"
+                    "  String headerLabel() => 'header';\n"
+                    "}\n"
+                ),
+            )
+            _write(
+                repo,
+                "lib/screens/sub/chat_screen_footer.dart",
+                (
+                    "part of 'package:part_rename_demo/features/chat/chat_view.dart';\n"
+                    "extension ChatScreenFooter on ChatScreen {\n"
+                    "  String footerLabel() => 'footer';\n"
+                    "}\n"
+                ),
+            )
+            res_both = _run_guard_cli("arch", "--repo", str(repo), "--base", "main", "--json")
+            self.assertEqual(res_both.returncode, 0, res_both.stdout + res_both.stderr)
+            self.assertEqual(json.loads(res_both.stdout)["violations"], [])
+
+    def test_rename_dart_part_still_blocks_added_part_or_converted_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_git_repo(repo)
+            _write(repo, "pubspec.yaml", "name: part_sneak_demo\n")
+            _write(
+                repo,
+                "lib/chat_screen.dart",
+                (
+                    "part 'chat_header.dart';\n"
+                    "class ChatScreen {\n"
+                    "  final String name = 'chat';\n"
+                    "  int count() => 1;\n"
+                    "}\n"
+                ),
+            )
+            _write(
+                repo,
+                "lib/chat_header.dart",
+                (
+                    "part of 'chat_screen.dart';\n"
+                    "extension ChatHeader on ChatScreen { String h() => 'h'; }\n"
+                ),
+            )
+            _write(
+                repo,
+                "lib/utils.dart",
+                (
+                    "class ChatUtils {\n"
+                    "  static String format(String s) => s.trim();\n"
+                    "}\n"
+                ),
+            )
+            _commit_all(repo, "base with one legacy part and one normal file")
+            _git(repo, "checkout", "-b", "feat/sneaky-part")
+
+            # Rename parent AND sneak in a brand-new `part` + `part of` => MUST FAIL
+            _git(repo, "mv", "lib/chat_screen.dart", "lib/chat_view.dart")
+            _write(
+                repo,
+                "lib/chat_view.dart",
+                (
+                    "part 'chat_header.dart';\n"
+                    "part 'chat_extra.dart';\n"
+                    "class ChatScreen {\n"
+                    "  final String name = 'chat';\n"
+                    "  int count() => 1;\n"
+                    "}\n"
+                ),
+            )
+            _write(
+                repo,
+                "lib/chat_header.dart",
+                (
+                    "part of 'chat_view.dart';\n"
+                    "extension ChatHeader on ChatScreen { String h() => 'h'; }\n"
+                ),
+            )
+            _write(repo, "lib/chat_extra.dart", "part of 'chat_view.dart';\n")
+            res_sneak = _run_guard_cli("arch", "--repo", str(repo), "--base", "main", "--json")
+            self.assertEqual(res_sneak.returncode, 1, res_sneak.stdout + res_sneak.stderr)
+            sneak_violations = [
+                v
+                for v in json.loads(res_sneak.stdout)["violations"]
+                if v["rule"] == "no-new-dart-part"
+            ]
+            self.assertEqual(
+                {v["path"] for v in sneak_violations},
+                {"lib/chat_view.dart", "lib/chat_extra.dart"},
+                sneak_violations,
+            )
+
+            # Remove brand-new part; instead rename normal utils.dart and convert it to `part of` => MUST FAIL
+            (repo / "lib/chat_extra.dart").unlink()
+            _git(repo, "mv", "lib/utils.dart", "lib/chat_utils_part.dart")
+            _write(
+                repo,
+                "lib/chat_view.dart",
+                (
+                    "part 'chat_header.dart';\n"
+                    "part 'chat_utils_part.dart';\n"
+                    "class ChatScreen {\n"
+                    "  final String name = 'chat';\n"
+                    "  int count() => 1;\n"
+                    "}\n"
+                ),
+            )
+            _write(
+                repo,
+                "lib/chat_utils_part.dart",
+                (
+                    "part of 'chat_view.dart';\n"
+                    "class ChatUtils {\n"
+                    "  static String format(String s) => s.trim();\n"
+                    "}\n"
+                ),
+            )
+            res_conv = _run_guard_cli("arch", "--repo", str(repo), "--base", "main", "--json")
+            self.assertEqual(res_conv.returncode, 1, res_conv.stdout + res_conv.stderr)
+            conv_violations = [
+                v
+                for v in json.loads(res_conv.stdout)["violations"]
+                if v["rule"] == "no-new-dart-part"
+            ]
+            self.assertEqual(
+                {v["path"] for v in conv_violations},
+                {"lib/chat_view.dart", "lib/chat_utils_part.dart"},
+                conv_violations,
+            )
 
 
 class TestArchMonotonicStructuralMetrics(unittest.TestCase):
@@ -302,6 +717,19 @@ class TestArchMonotonicStructuralMetrics(unittest.TestCase):
             same_report = json.loads(res_same.stdout)
             self.assertEqual(same_report["violations"], [])
             self.assertEqual(same_report["advisories"], [])
+
+            # Pure rename of over-limit legacy file preserves pre-rename advisory baseline
+            _git(repo, "mv", "lib/legacy_fat.dart", "lib/legacy_fat_renamed.dart")
+            res_rename_same = _run_guard_cli(
+                "arch", "--repo", str(repo), "--base", "main", *thresholds, "--json"
+            )
+            self.assertEqual(
+                res_rename_same.returncode, 0, res_rename_same.stdout + res_rename_same.stderr
+            )
+            rename_same_report = json.loads(res_rename_same.stdout)
+            self.assertEqual(rename_same_report["violations"], [])
+            self.assertEqual(rename_same_report["advisories"], [])
+            _git(repo, "mv", "lib/legacy_fat_renamed.dart", "lib/legacy_fat.dart")
 
             worse_src = (
                 "import 'dep_0.dart';\n"
