@@ -46,3 +46,43 @@ jobs:
       - name: Self-check repository with polyglot_guard arch
         if: matrix.os == 'ubuntu-latest'
         run: python tools/polyglot_guard.py arch --repo . --base origin/main --require-zero-cycles
+
+  self-guard:
+    name: Engineering Guard
+    permissions:
+      contents: read
+    uses: ./.github/workflows/reusable-guard.yml
+    with:
+      run_arch: true
+      require_zero_cycles: true
+      post_pr_comment: false
+      run_stress: true
+      stress_runs: 5
+      stress_cpus: 2
+      stress_jitter: true
+      stress_command: python -m unittest discover -s tools -p "test_*.py" -v
+      toolchain: none
+      guard_ref: ${{ github.ref }}
+
+  self-guard-no-tests:
+    name: Engineering Guard (No-Test Skip)
+    permissions:
+      contents: read
+    uses: ./.github/workflows/reusable-guard.yml
+    with:
+      run_arch: false
+      run_stress: true
+      stress_runs: 5
+      base_ref: HEAD
+      toolchain: none
+      guard_ref: ${{ github.ref }}
+
+  self-guard-stress-disabled:
+    name: Engineering Guard (Stress Disabled)
+    permissions:
+      contents: read
+    uses: ./.github/workflows/reusable-guard.yml
+    with:
+      run_arch: false
+      run_stress: false
+      guard_ref: ${{ github.ref }}

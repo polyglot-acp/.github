@@ -1070,6 +1070,96 @@ class TestStressHarness(unittest.TestCase):
             self.assertIn("--repo", res.stderr)
             self.assertIn("--seed 9001", res.stderr)
 
+    def test_stress_plan_json_with_changed_tests_distinct_seeds_and_empty_skip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_git_repo(repo)
+            _write(repo, "pubspec.yaml", "name: demo_mobile\ndependencies:\n  flutter:\n    sdk: flutter\n")
+            _write(repo, "lib/app.dart", "class App {}\n")
+            _commit_all(repo, "base")
+            _git(repo, "checkout", "-b", "feat/stress-plan")
+
+            # Clean branch (no changed test files): has_targets=false, rounds=[]
+            res_empty = _run_guard_cli(
+                "stress", "--repo", str(repo), "--base", "main", "--runs", "5", "--plan-json"
+            )
+            self.assertEqual(res_empty.returncode, 0, res_empty.stdout + res_empty.stderr)
+            empty_plan = json.loads(res_empty.stdout)
+            self.assertFalse(empty_plan["has_targets"])
+            self.assertEqual(empty_plan["runs"], 5)
+            self.assertEqual(empty_plan["targets"], [])
+            self.assertEqual(empty_plan["rounds"], [])
+
+            # With --fail-on-empty, empty plan returns exit 1
+            res_empty_fail = _run_guard_cli(
+                "stress",
+                "--repo", str(repo),
+                "--base", "main",
+                "--runs", "5",
+                "--plan-json",
+                "--fail-on-empty",
+            )
+            self.assertEqual(res_empty_fail.returncode, 1)
+
+            # Custom command overrides empty git diff
+            res_custom = _run_guard_cli(
+                "stress",
+                "--repo", str(repo),
+                "--base", "main",
+                "--runs", "3",
+                "--seed", "700",
+                "--plan-json",
+                "--",
+                "echo",
+                "ok",
+            )
+            self.assertEqual(res_custom.returncode, 0, res_custom.stdout + res_custom.stderr)
+            custom_plan = json.loads(res_custom.stdout)
+            self.assertTrue(custom_plan["has_targets"])
+            self.assertEqual(custom_plan["targets"][0]["cmd"], ["echo", "ok"])
+            self.assertEqual(
+                custom_plan["rounds"],
+                [
+                    {"round": 1, "total": 3, "seed": 700, "label": "1/3"},
+                    {"round": 2, "total": 3, "seed": 701, "label": "2/3"},
+                    {"round": 3, "total": 3, "seed": 702, "label": "3/3"},
+                ],
+            )
+
+            # Changed Dart test file: 5 distinct randomized seeds emitted
+            _write(repo, "test/sample_test.dart", "void main() {}\n")
+            res_active = _run_guard_cli(
+                "stress", "--repo", str(repo), "--base", "main", "--runs", "5", "--plan-json"
+            )
+            self.assertEqual(res_active.returncode, 0, res_active.stdout + res_active.stderr)
+            active_plan = json.loads(res_active.stdout)
+            self.assertTrue(active_plan["has_targets"])
+            self.assertEqual(len(active_plan["targets"]), 1)
+            self.assertEqual(
+                active_plan["targets"][0]["cmd"], ["flutter", "test", "test/sample_test.dart"]
+            )
+            self.assertEqual(len(active_plan["rounds"]), 5)
+            self.assertEqual(
+                [r["label"] for r in active_plan["rounds"]], ["1/5", "2/5", "3/5", "4/5", "5/5"]
+            )
+            seeds = [r["seed"] for r in active_plan["rounds"]]
+            self.assertEqual(len(set(seeds)), 5)
+            self.assertTrue(all(isinstance(s, int) and s >= 1 for s in seeds))
+
+    def test_stress_fails_closed_when_base_ref_is_unresolvable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_git_repo(repo)
+            _write(repo, "lib/a.dart", "class A {}\n")
+            _commit_all(repo, "init")
+
+            for extra in ([], ["--plan-json"]):
+                res = _run_guard_cli(
+                    "stress", "--repo", str(repo), "--base", "nonexistent-ref-xyz", *extra
+                )
+                self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                self.assertIn("unable to resolve base ref", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
