@@ -231,12 +231,123 @@ jobs:
               );
             }
 
-  stress:
-    name: Flake Stress Guard
+  stress-plan:
+    name: Flake Stress Plan
     if: ${{ inputs.run_stress }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      has_targets: ${{ steps.plan.outputs.has_targets }}
+      rounds: ${{ steps.plan.outputs.rounds }}
+      target_count: ${{ steps.plan.outputs.target_count }}
+      planned_runs: ${{ steps.plan.outputs.planned_runs }}
+    steps:
+      - name: Checkout target repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checkout polyglot_guard tooling
+        uses: actions/checkout@v4
+        with:
+          repository: polyglot-acp/.github
+          ref: ${{ inputs.guard_ref }}
+          path: .polyglot-guard-tools
+          sparse-checkout: |
+            tools
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Plan parallel flake stress rounds
+        id: plan
+        shell: python
+        env:
+          INPUT_BASE_REF: ${{ inputs.base_ref }}
+          GITHUB_BASE_REF_NAME: ${{ github.base_ref }}
+          STRESS_RUNS: ${{ inputs.stress_runs }}
+          STRESS_COMMAND: ${{ inputs.stress_command }}
+        run: |
+          import json, math, os, shlex, subprocess, sys
+
+          # GitHub Actions caps matrix expansions at 256 jobs per workflow run.
+          MAX_MATRIX_ROUNDS = 256
+
+          raw_runs = float(os.environ["STRESS_RUNS"])
+          if not math.isfinite(raw_runs) or not raw_runs.is_integer():
+              print(
+                  f"[polyglot_guard stress-plan] ERROR: stress_runs must be an integer, got {os.environ['STRESS_RUNS']!r}",
+                  file=sys.stderr,
+              )
+              sys.exit(2)
+          runs = int(raw_runs)
+          if runs < 1 or runs > MAX_MATRIX_ROUNDS:
+              print(
+                  f"[polyglot_guard stress-plan] ERROR: stress_runs must be between 1 and {MAX_MATRIX_ROUNDS}, got {runs}",
+                  file=sys.stderr,
+              )
+              sys.exit(2)
+
+          base_ref = os.environ["INPUT_BASE_REF"].strip()
+          if not base_ref:
+              gh_base = os.environ["GITHUB_BASE_REF_NAME"].strip()
+              base_ref = f"origin/{gh_base}" if gh_base else "origin/main"
+
+          cmd = [
+              sys.executable,
+              ".polyglot-guard-tools/tools/polyglot_guard.py",
+              "stress",
+              "--repo", ".",
+              "--base", base_ref,
+              "--runs", str(runs),
+              "--plan-json",
+          ]
+          custom = os.environ["STRESS_COMMAND"].strip()
+          if custom:
+              cmd.append("--")
+              cmd.extend(shlex.split(custom))
+
+          res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=None, text=True)
+          if res.returncode != 0:
+              sys.exit(res.returncode)
+
+          plan = json.loads(res.stdout)
+          has_targets = bool(plan["has_targets"])
+          rounds = plan["rounds"]
+          targets = plan["targets"]
+
+          print(
+              f"[polyglot_guard stress-plan] base={base_ref} has_targets={has_targets} "
+              f"targets={len(targets)} planned_runs={runs}"
+          )
+          for t in targets:
+              print(f"  target [{t['label']}] cwd={t['cwd']} cmd={t['cmd']}")
+          for r in rounds:
+              print(f"  round {r['label']} seed={r['seed']}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"has_targets={'true' if has_targets else 'false'}\n")
+              fh.write(f"target_count={len(targets)}\n")
+              fh.write(f"planned_runs={runs}\n")
+              if has_targets:
+                  fh.write(f"rounds={json.dumps(rounds, separators=(',', ':'))}\n")
+
+  stress-round:
+    name: Flake Stress Round ${{ matrix.label }}
+    needs: [stress-plan]
+    if: ${{ inputs.run_stress && needs.stress-plan.result == 'success' && needs.stress-plan.outputs.has_targets == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # Provide a 1-item placeholder when rounds is empty so GitHub Actions never fails
+        # matrix expansion when run_stress is false, stress-plan fails, or has_targets is false.
+        include: ${{ fromJSON(needs.stress-plan.outputs.rounds || '[{"round":0,"total":0,"seed":0,"label":"none"}]') }}
     steps:
       - name: Checkout target repository
         uses: actions/checkout@v4
@@ -278,15 +389,15 @@ jobs:
           node-version: "22"
           cache: npm
 
-      - name: Run polyglot_guard stress
+      - name: Run polyglot_guard stress round ${{ matrix.label }}
         shell: python
         env:
           INPUT_BASE_REF: ${{ inputs.base_ref }}
           GITHUB_BASE_REF_NAME: ${{ github.base_ref }}
-          STRESS_RUNS: ${{ inputs.stress_runs }}
           STRESS_CPUS: ${{ inputs.stress_cpus }}
           STRESS_JITTER: ${{ inputs.stress_jitter }}
           STRESS_COMMAND: ${{ inputs.stress_command }}
+          ROUND_SEED: ${{ matrix.seed }}
         run: |
           import os, shlex, subprocess, sys
 
@@ -301,8 +412,10 @@ jobs:
               "stress",
               "--repo", ".",
               "--base", base_ref,
-              "--runs", str(int(float(os.environ["STRESS_RUNS"]))),
+              "--runs", "1",
+              "--seed", str(int(os.environ["ROUND_SEED"])),
               "--cpus", str(int(float(os.environ["STRESS_CPUS"]))),
+              "--fail-on-empty",
           ]
           if os.environ["STRESS_JITTER"].lower() == "true":
               cmd.append("--jitter")
@@ -313,3 +426,65 @@ jobs:
               cmd.extend(shlex.split(custom))
 
           sys.exit(subprocess.call(cmd))
+
+  stress:
+    name: Flake Stress Guard
+    needs: [stress-plan, stress-round]
+    # Use always() whenever run_stress is enabled so this required aggregator check is never
+    # skipped (GitHub treats skipped required checks as green) when upstream jobs fail or cancel.
+    if: ${{ always() && inputs.run_stress }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Verify flake stress rounds
+        shell: bash
+        env:
+          PLAN_RESULT: ${{ needs.stress-plan.result }}
+          HAS_TARGETS: ${{ needs.stress-plan.outputs.has_targets }}
+          TARGET_COUNT: ${{ needs.stress-plan.outputs.target_count }}
+          PLANNED_RUNS: ${{ needs.stress-plan.outputs.planned_runs }}
+          ROUND_RESULT: ${{ needs.stress-round.result }}
+        run: |
+          set -euo pipefail
+          echo "stress-plan result : ${PLAN_RESULT:-<empty>}"
+          echo "has_targets        : ${HAS_TARGETS:-<empty>}"
+          echo "target_count       : ${TARGET_COUNT:-<empty>}"
+          echo "planned_runs       : ${PLANNED_RUNS:-<empty>}"
+          echo "stress-round result: ${ROUND_RESULT:-<empty>}"
+
+          if [[ "${PLAN_RESULT}" != "success" ]]; then
+            echo "::error::Flake Stress Plan did not succeed (result=${PLAN_RESULT:-<empty>})."
+            exit 1
+          fi
+
+          if [[ "${HAS_TARGETS}" == "false" ]]; then
+            if [[ "${ROUND_RESULT}" != "skipped" ]]; then
+              echo "::error::Unexpected stress-round result '${ROUND_RESULT:-<empty>}' when has_targets=false."
+              exit 1
+            fi
+            echo "No changed test files detected relative to base; 0 flake stress rounds required."
+            {
+              echo "### Flake Stress Guard"
+              echo ""
+              echo "PASS (0 changed test targets relative to base; parallel rounds intentionally skipped)."
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          if [[ "${HAS_TARGETS}" != "true" ]]; then
+            echo "::error::Invalid or missing has_targets output from Flake Stress Plan ('${HAS_TARGETS:-<empty>}')."
+            exit 1
+          fi
+
+          if [[ "${ROUND_RESULT}" != "success" ]]; then
+            echo "::error::One or more parallel flake stress rounds did not succeed (result=${ROUND_RESULT:-<empty>})."
+            exit 1
+          fi
+
+          echo "All ${PLANNED_RUNS:-?} parallel flake stress rounds passed across ${TARGET_COUNT:-?} target(s)."
+          {
+            echo "### Flake Stress Guard"
+            echo ""
+            echo "PASS (${PLANNED_RUNS:-?} parallel randomized rounds passed across ${TARGET_COUNT:-?} target(s))."
+          } >> "${GITHUB_STEP_SUMMARY}"

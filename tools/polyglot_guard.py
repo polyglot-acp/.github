@@ -2399,6 +2399,22 @@ def spawn_pinned_process(
     return proc, f"best-effort (platform '{sys.platform}' does not expose hard CPU affinity)"
 
 
+def _generate_stress_seeds(
+    runs: int, start_seed: Optional[int], rng: random.SystemRandom
+) -> List[int]:
+    """Generate `runs` distinct positive ordering seeds."""
+    if start_seed is not None:
+        return [start_seed + idx for idx in range(runs)]
+    seen: Set[int] = set()
+    seeds: List[int] = []
+    while len(seeds) < runs:
+        candidate = rng.randint(1, 2**31 - 1)
+        if candidate not in seen:
+            seen.add(candidate)
+            seeds.append(candidate)
+    return seeds
+
+
 def run_stress(args: argparse.Namespace) -> int:
     if args.runs < 1:
         print("[polyglot_guard stress] ERROR: --runs must be >= 1", file=sys.stderr)
@@ -2419,15 +2435,60 @@ def run_stress(args: argparse.Namespace) -> int:
     if custom_cmd:
         targets = [StressTarget(label="custom", cwd=repo_root, cmd=custom_cmd)]
     else:
-        targets = discover_changed_test_targets(repo_root, args.base)
-        if not targets:
+        git_repo = GitRepo(repo_root)
+        if git_repo.is_git_repo() and git_repo.resolve_merge_base(args.base) is None:
             print(
-                f"[polyglot_guard stress] No changed test files relative to '{args.base}'. Skipping."
+                f"[polyglot_guard stress] ERROR: unable to resolve base ref '{args.base}' "
+                f"in {repo_root}. Fetch full history (e.g. `fetch-depth: 0`) or pass a valid "
+                "`--base <ref>`.",
+                file=sys.stderr,
             )
-            return 1 if args.fail_on_empty else 0
+            return 2
+        targets = discover_changed_test_targets(repo_root, args.base)
+
+    rng = random.SystemRandom()
+
+    if getattr(args, "plan_json", False):
+        if not targets and args.fail_on_empty:
+            print(
+                f"[polyglot_guard stress] No changed test files relative to '{args.base}'.",
+                file=sys.stderr,
+            )
+            return 1
+        seeds = _generate_stress_seeds(args.runs, args.seed, rng) if targets else []
+        plan = {
+            "has_targets": bool(targets),
+            "runs": args.runs,
+            "targets": [
+                {
+                    "label": t.label,
+                    "cwd": normalize_rel_path(str(t.cwd.resolve().relative_to(repo_root)))
+                    if t.cwd.resolve() != repo_root
+                    else ".",
+                    "cmd": t.cmd,
+                }
+                for t in targets
+            ],
+            "rounds": [
+                {
+                    "round": idx,
+                    "total": args.runs,
+                    "seed": seed,
+                    "label": f"{idx}/{args.runs}",
+                }
+                for idx, seed in enumerate(seeds, start=1)
+            ],
+        }
+        print(json.dumps(plan))
+        return 0
+
+    if not targets:
+        print(
+            f"[polyglot_guard stress] No changed test files relative to '{args.base}'. Skipping."
+        )
+        return 1 if args.fail_on_empty else 0
 
     cpu_ids = select_cpu_ids(args.cpus)
-    rng = random.SystemRandom()
 
     print(
         f"[polyglot_guard stress] targets={len(targets)} runs={args.runs} "
@@ -2484,12 +2545,8 @@ def run_stress(args: argparse.Namespace) -> int:
                 )
                 jitter_procs.append(j_proc)
 
-        for run_idx in range(1, args.runs + 1):
-            run_seed = (
-                args.seed + (run_idx - 1)
-                if args.seed is not None
-                else rng.randint(1, 2**31 - 1)
-            )
+        seeds = _generate_stress_seeds(args.runs, args.seed, rng)
+        for run_idx, run_seed in enumerate(seeds, start=1):
             for target in targets:
                 seeded_cmd = inject_seed_into_command(target.cmd, run_seed)
                 run_env = os.environ.copy()
@@ -2609,6 +2666,11 @@ def build_parser() -> argparse.ArgumentParser:
     stress_p.add_argument("--seed", type=int, default=None, help="Starting ordering seed (default: random)")
     stress_p.add_argument("--timeout", type=float, default=None, help="Optional per-run timeout in seconds")
     stress_p.add_argument("--dry-run", action="store_true", help="Print targets and commands without running")
+    stress_p.add_argument(
+        "--plan-json",
+        action="store_true",
+        help="Emit machine-readable JSON plan (targets and per-round seeds) without running",
+    )
     stress_p.add_argument("--fail-on-empty", action="store_true", help="Fail if no changed tests are found")
     stress_p.add_argument("command", nargs=argparse.REMAINDER, help="Optional custom command after `--`")
 
