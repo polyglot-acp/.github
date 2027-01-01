@@ -197,13 +197,11 @@ async function verifyLatestCheckRun(github, params) {
       filter: 'all',
       per_page: GITHUB_API_PER_PAGE,
     },
-    (response) => {
-      if (!response || !response.data || !Array.isArray(response.data.check_runs)) {
-        throw new Error('Unexpected response shape from checks.listForRef.');
-      }
-      return response.data.check_runs;
-    },
   );
+
+  if (!Array.isArray(checkRuns)) {
+    return { ok: false, reason: 'Unexpected non-array response listing check runs.' };
+  }
 
   const matchingRuns = checkRuns.filter(
     (run) =>

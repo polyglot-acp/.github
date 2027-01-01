@@ -54,19 +54,15 @@ function makeMockGithub(overrides = {}) {
   };
 
   const checkRunPages = overrides.checkRunPages || [
-    {
-      data: {
-        check_runs: [
-          {
-            id: 1001,
-            name: CHECK_NAME,
-            status: 'completed',
-            conclusion: 'success',
-            app: { slug: 'github-actions' },
-          },
-        ],
+    [
+      {
+        id: 1001,
+        name: CHECK_NAME,
+        status: 'completed',
+        conclusion: 'success',
+        app: { slug: 'github-actions' },
       },
-    },
+    ],
   ];
 
   const comparison =
@@ -125,6 +121,9 @@ function makeMockGithub(overrides = {}) {
         if (overrides.prError) {
           throw overrides.prError;
         }
+        if (mapFn) {
+          return prPages.flatMap((page) => mapFn({ data: page }));
+        }
         return prPages.flat();
       }
       if (endpoint === listForRef) {
@@ -132,12 +131,15 @@ function makeMockGithub(overrides = {}) {
         if (overrides.checksError) {
           throw overrides.checksError;
         }
-        const collected = [];
-        for (const page of checkRunPages) {
-          const items = mapFn ? mapFn(page) : page.data.check_runs;
-          collected.push(...items);
+        if (overrides.checkRunsResult !== undefined) {
+          return overrides.checkRunsResult;
         }
-        return collected;
+        // Matches @octokit/plugin-paginate-rest: normalizePaginatedListResponse
+        // unwraps { total_count, check_runs } into an array (response.data).
+        if (mapFn) {
+          return checkRunPages.flatMap((page) => mapFn({ data: page }));
+        }
+        return checkRunPages.flat();
       }
       throw new Error('Unexpected paginate endpoint');
     },
@@ -176,32 +178,24 @@ test('skips when all five invariants hold (including paginated PRs and check run
       ],
     ],
     checkRunPages: [
-      {
-        data: {
-          check_runs: [
-            {
-              id: 500,
-              name: CHECK_NAME,
-              status: 'completed',
-              conclusion: 'failure',
-              app: { slug: 'github-actions' },
-            },
-          ],
+      [
+        {
+          id: 500,
+          name: CHECK_NAME,
+          status: 'completed',
+          conclusion: 'failure',
+          app: { slug: 'github-actions' },
         },
-      },
-      {
-        data: {
-          check_runs: [
-            {
-              id: 900,
-              name: CHECK_NAME,
-              status: 'completed',
-              conclusion: 'success',
-              app: { slug: 'github-actions' },
-            },
-          ],
+      ],
+      [
+        {
+          id: 900,
+          name: CHECK_NAME,
+          status: 'completed',
+          conclusion: 'success',
+          app: { slug: 'github-actions' },
         },
-      },
+      ],
     ],
   });
 
@@ -396,26 +390,22 @@ test('condition (c): fails open when main commit tree SHA differs from PR head t
 test('condition (d): ignores non-github-actions check runs with matching name', async () => {
   const github = makeMockGithub({
     checkRunPages: [
-      {
-        data: {
-          check_runs: [
-            {
-              id: 2000,
-              name: CHECK_NAME,
-              status: 'completed',
-              conclusion: 'success',
-              app: { slug: 'third-party-ci' },
-            },
-            {
-              id: 2001,
-              name: CHECK_NAME,
-              status: 'completed',
-              conclusion: 'success',
-              app: null,
-            },
-          ],
+      [
+        {
+          id: 2000,
+          name: CHECK_NAME,
+          status: 'completed',
+          conclusion: 'success',
+          app: { slug: 'third-party-ci' },
         },
-      },
+        {
+          id: 2001,
+          name: CHECK_NAME,
+          status: 'completed',
+          conclusion: 'success',
+          app: null,
+        },
+      ],
     ],
   });
 
@@ -429,36 +419,47 @@ test('condition (d): ignores non-github-actions check runs with matching name', 
   assert.match(result.reason, /No github-actions check run/);
 });
 
+test('condition (d): fails open when checks.listForRef pagination returns non-array', async () => {
+  const github = makeMockGithub({
+    checkRunsResult: { unexpected: true },
+  });
+
+  const result = await evaluateMainSkip({
+    github,
+    context: makeContext(),
+    checkName: CHECK_NAME,
+  });
+
+  assert.equal(result.skip, false);
+  assert.match(result.reason, /Unexpected non-array response listing check runs/);
+});
+
 test('condition (d): selects latest github-actions run and fails open if latest failed or is in progress', async () => {
   const githubFailedLatest = makeMockGithub({
     checkRunPages: [
-      {
-        data: {
-          check_runs: [
-            {
-              id: 100,
-              name: CHECK_NAME,
-              status: 'completed',
-              conclusion: 'success',
-              app: { slug: 'github-actions' },
-            },
-            {
-              id: 200,
-              name: CHECK_NAME,
-              status: 'completed',
-              conclusion: 'failure',
-              app: { slug: 'github-actions' },
-            },
-            {
-              id: 300,
-              name: CHECK_NAME,
-              status: 'completed',
-              conclusion: 'success',
-              app: { slug: 'spoofed-app' },
-            },
-          ],
+      [
+        {
+          id: 100,
+          name: CHECK_NAME,
+          status: 'completed',
+          conclusion: 'success',
+          app: { slug: 'github-actions' },
         },
-      },
+        {
+          id: 200,
+          name: CHECK_NAME,
+          status: 'completed',
+          conclusion: 'failure',
+          app: { slug: 'github-actions' },
+        },
+        {
+          id: 300,
+          name: CHECK_NAME,
+          status: 'completed',
+          conclusion: 'success',
+          app: { slug: 'spoofed-app' },
+        },
+      ],
     ],
   });
 
@@ -472,26 +473,22 @@ test('condition (d): selects latest github-actions run and fails open if latest 
 
   const githubInProgressLatest = makeMockGithub({
     checkRunPages: [
-      {
-        data: {
-          check_runs: [
-            {
-              id: 100,
-              name: CHECK_NAME,
-              status: 'completed',
-              conclusion: 'success',
-              app: { slug: 'github-actions' },
-            },
-            {
-              id: 250,
-              name: CHECK_NAME,
-              status: 'in_progress',
-              conclusion: null,
-              app: { slug: 'github-actions' },
-            },
-          ],
+      [
+        {
+          id: 100,
+          name: CHECK_NAME,
+          status: 'completed',
+          conclusion: 'success',
+          app: { slug: 'github-actions' },
         },
-      },
+        {
+          id: 250,
+          name: CHECK_NAME,
+          status: 'in_progress',
+          conclusion: null,
+          app: { slug: 'github-actions' },
+        },
+      ],
     ],
   });
 
