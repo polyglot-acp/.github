@@ -4,12 +4,14 @@ on:
   push:
     branches: [main]
     paths:
+      - "actions/**"
       - "tools/**"
       - ".github/workflows/reusable-guard.yml"
       - ".github/workflows/guard-ci.yml"
   pull_request:
     branches: [main]
     paths:
+      - "actions/**"
       - "tools/**"
       - ".github/workflows/reusable-guard.yml"
       - ".github/workflows/guard-ci.yml"
@@ -46,6 +48,55 @@ jobs:
       - name: Self-check repository with polyglot_guard arch
         if: matrix.os == 'ubuntu-latest'
         run: python tools/polyglot_guard.py arch --repo . --base origin/main --require-zero-cycles
+
+  check-main-skip-tests:
+    name: check-main-skip tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run check-main-skip unit tests
+        run: node --test actions/check-main-skip/check-main-skip.test.js
+
+      - name: Smoke-test ./actions/check-main-skip composite action
+        id: smoke_skip
+        uses: ./actions/check-main-skip
+        with:
+          check-name: check-main-skip tests (${{ matrix.os }})
+
+      - name: Verify smoke-test outputs
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SMOKE_SKIP: ${{ steps.smoke_skip.outputs.skip }}
+          SMOKE_REASON: ${{ steps.smoke_skip.outputs.reason }}
+        run: |
+          node - <<'EOF'
+          const assert = require('node:assert/strict');
+          const skip = process.env.SMOKE_SKIP;
+          const reason = process.env.SMOKE_REASON;
+          const eventName = process.env.EVENT_NAME;
+          console.log({ eventName, skip, reason });
+          assert.ok(skip === 'true' || skip === 'false', 'skip must be strict boolean string');
+          assert.ok(typeof reason === 'string' && reason.length > 0, 'reason must be non-empty');
+          if (eventName === 'pull_request') {
+            assert.equal(skip, 'false', 'pull_request event must fail open to skip=false');
+          }
+          EOF
 
   self-guard:
     name: Engineering Guard

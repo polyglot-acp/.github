@@ -63,6 +63,43 @@ jobs:
       run_stress: false
 ```
 
+### 4. `actions/check-main-skip` (Shared `main` Duplicate-Test Skip Action)
+Org-wide composite action (`polyglot-acp/.github/actions/check-main-skip@main`) that determines whether a `push` to `main` can safely skip duplicate test execution after a pull request merges, without duplicating evaluation scripts across repositories or maintaining fragile language-specific lockfile allowlists/blocklists.
+
+- **Cache-Hit-First Caller Contract**: Floating toolchain channels (such as `dtolnay/rust-toolchain@stable` or Flutter `stable`) can rotate cache keys even when no lockfile changes. Callers must therefore restore all required caches **first**, invoke `polyglot-acp/.github/actions/check-main-skip@main` with `check-name`, and skip tests **only** when **both** every required cache reports `cache-hit == 'true'` **and** this action outputs `skip == 'true'`.
+- **Fail-Open GitHub Invariants**: Outputs `skip='true'` only when all five checks hold (and fails open to `skip='false'` on any mismatch, missing input, or API exception):
+  1. Event is `push` to `refs/heads/main` with valid non-zero 40-hex `sha`, matching `payload.after` (when present), and valid non-zero 40-hex `payload.before`.
+  2. Paginated `listPullRequestsAssociatedWithCommit` finds a unique merged PR targeting `main` whose `merge_commit_sha` equals `context.sha`.
+  3. The `main` commit's Git tree SHA equals the PR head commit's Git tree SHA identically.
+  4. Paginated `checks.listForRef` (`filter: 'all'`) on the PR head commit finds the latest `github-actions` (`app.slug === 'github-actions'`) check run with exact `name === check-name` in `status === 'completed'` and `conclusion === 'success'`.
+  5. `compareCommitsWithBasehead(before...sha)` returns `status === 'ahead'`, `files.length < 300` (below GitHub's 300-file Compare API truncation cap), and zero changed or renamed files under `.github/` (checking both `filename` and `previous_filename`).
+- **Self-test CI**: `.github/workflows/guard-ci.yml` executes `node --test actions/check-main-skip/check-main-skip.test.js` and smoke-invokes `./actions/check-main-skip` on both `ubuntu-latest` and `windows-latest`.
+
+Minimal caller integration:
+
+```yaml
+jobs:
+  test:
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: ...
+          key: ...
+      - id: main_skip
+        uses: polyglot-acp/.github/actions/check-main-skip@main
+        with:
+          check-name: "My PR Check Name"
+      - name: Run tests
+        if: ${{ !(steps.cache.outputs.cache-hit == 'true' && steps.main_skip.outputs.skip == 'true') }}
+        run: ...
+```
+
 ---
 
 ## One-Time Org GitHub App Setup
